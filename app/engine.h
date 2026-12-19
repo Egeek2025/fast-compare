@@ -12,6 +12,7 @@
 #include "align.h"
 #include "config.h"
 #include "source.h"
+#include "storage.h"
 
 namespace fastcmp {
 
@@ -31,9 +32,10 @@ struct RunResult {
   nlohmann::json to_json() const;
 };
 
-// Runs the diff. Diff files go to `data_dir` (part-NNNNN.parquet).
+// Runs the diff. Spill files go to the local `spill_dir`; diff files to `data_dir`
+// (part-NNNNN.parquet), which may be on S3 or HDFS.
 RunResult run_diff(const Config& cfg, const Plan& plan, const Dataset& left, const Dataset& right,
-                   const std::string& spill_dir, const std::string& data_dir);
+                   const std::string& spill_dir, const Location& data_dir);
 
 // Partition count the engine will use for these inputs.
 int choose_partitions(const Config& cfg, const Dataset& left, const Dataset& right, int threads);

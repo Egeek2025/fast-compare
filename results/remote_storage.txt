@@ -1,0 +1,57 @@
+S3 / HDFS access, same 4-core Xeon box (15 GB), 2026-12-19. Everything runs on
+one machine over loopback, so these numbers show client overhead, not network speed.
+
+Servers
+  HDFS: Apache Hadoop 3.4.1 (docker apache/hadoop:3.4.1), one NameNode + one DataNode,
+        host networking, replication 1, no short-circuit reads.
+  S3:   SeaweedFS (docker chrislusf/seaweedfs:latest) S3 gateway. (The MinIO images could
+        not be pulled here: not on Docker Hub any more, quay.io not reachable.)
+  Client side: Arrow 26.0.1 (pyarrow wheel libs), Java 21 for libhdfs.
+
+Data: bench100m/gen.py, 20M rows per side, Parquet, 8 + 8 files, 1.41 GB total.
+
+1. Raw sequential read of the 16 Parquet files through the hdfs.h C API
+   (same C program linked against each library; 4 MB reads; data in page cache)
+
+                                 1 thread           4 threads (one file each)
+   libhdfs (JNI, Hadoop 3.4.1)   1404-1469 MB/s     1967-2251 MB/s
+   libhdfs3 (ClickHouse fork)    2261-2493 MB/s     3788-4134 MB/s
+   connect                       0.64-0.89 s (JVM)  <0.01 s
+   peak RSS (4 threads)          151 MB             11 MB
+   CPU time (4 threads)          3.6 s              0.8 s
+   `hdfs dfs -cat` (Java CLI):   2.58 s for 1.41 GB = 548 MB/s incl. JVM start
+
+2. Full Parquet decode of both sides (pyarrow dataset, 4 threads)
+   local disk           2.9-3.9 s
+   HDFS via Arrow (JNI) 2.5-2.8 s
+   S3 via Arrow         3.1-3.4 s
+   -> once Parquet is decoded the client library is not the bottleneck.
+
+   Same through Arrow with libhdfs3 dropped in as libhdfs.so: fails
+   ("Unexpected HDFS working directory URI: /user/root": libhdfs3 returns a bare path
+   where Arrow expects a URI), and Arrow still requires libjvm.so to be loadable.
+   So libhdfs3 needs its own arrow::fs::FileSystem adapter.
+
+3. S3 raw reads (Arrow S3FileSystem vs boto3, sequential stream)
+   Arrow stream, 4 MB reads, 1 thread: 364-456 MB/s (one ranged GET per read call)
+   Arrow stream, 16/64 MB reads:       872-874 MB/s
+   Arrow, 4 threads:                   1304-1313 MB/s
+   boto3 1 / 4 threads:                1571-1617 / 2194-2275 MB/s
+   Parquet reading uses coalesced, concurrent range reads (pre_buffer), see 2.
+
+4. fastcmp diff, 20M vs 20M rows, 60% changed, input and output on the same store,
+   3 runs each, data in page cache (wall seconds; read+hash+spill / cancel+write)
+
+   local   8.8  9.7 10.6     read 3.7-4.6   cancel+write 5.0-5.8
+   S3     11.4 12.2 12.5     read 5.0-5.7   cancel+write 6.2-6.8   (32 files uploaded, 540 MB)
+   HDFS   13.7 14.4 14.8     read 4.7       cancel+write 8.0       (incl. ~0.7 s JVM start)
+
+   All runs: 11,994,499 extra rows per side, same as local and DuckDB.
+   HDFS writes go through one JNI client from 4 threads; the DataNode shares the 4 cores.
+
+5. libhdfs3 (github.com/ClickHouse/libhdfs3, master d8755c1, 2026-12-09)
+   build: protobuf, libxml2, libgsasl, krb5, uuid, boost headers, yasm (ISA-L); 53 s on 4 cores,
+   libhdfs3.so 42 MB with debug info.
+   Not found in the source: dfs.encrypt.data.transfer, data transfer protection (SASL QOP),
+   hadoop.rpc.protection, KMS / encryption zones, ViewFs, observer reads, hedged reads.
+   Present: Kerberos (GSASL), NameNode HA (dfs.nameservices), short-circuit reads, erasure coding reads.

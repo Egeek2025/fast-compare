@@ -21,7 +21,8 @@ include/nkdiff/
   diff.h         两遍流程 diff_tables()：先比桶指纹、只重读不一致的桶（差异少时用），以及只算指纹的 fingerprint_table()
   spill_diff.h   单遍流程 SpillDiff：只读一遍，按哈希分区落盘（或放内存），再逐分区精确抵消（差异多或数据只能读一遍时用）
 src/             对应实现
-tests/           单元测试（26 个用例）和 fastcmp 端到端测试 e2e.py
+tests/           单元测试（26 个用例）、fastcmp 端到端测试 e2e.py，以及 S3/HDFS 上的端到端测试 e2e_remote.py
+docs/            S3/HDFS 接入方式的比较、Iceberg C++ 库的评估
 bench/           生成数据的基准测试
 results/         本机跑出的基准结果原文
 spark/           Spark 集成：按行哈希 shuffle 后在每个分区里用 JNI 调 nkdiff，见 spark/README.md
@@ -135,7 +136,7 @@ nkdiff::SpillDiffStats st = d.finish([&](int partition) { return make_my_sink(pa
 
 ## fastcmp 命令行工具（第一期）
 
-`fastcmp` 比对两个本地目录或文件（Parquet、ORC、CSV/DSV），把两边多出来的行写成一个 Parquet 目录。不需要主键：同样的行出现几次就比几次（多重集）。只读一遍数据：读的同时按行哈希分区落盘，再逐个分区抵消，剩下的就是差异。
+`fastcmp` 比对两个目录或文件（Parquet、ORC、CSV/DSV），把两边多出来的行写成一个 Parquet 目录。输入和输出可以是本地路径、`s3://` 或 `hdfs://`，两边可以在不同的存储上（见下面“读写 S3 和 HDFS”）。不需要主键：同样的行出现几次就比几次（多重集）。只读一遍数据：读的同时按行哈希分区落盘，再逐个分区抵消，剩下的就是差异。
 
 ```
 fastcmp diff --left /data/a --right /data/b -o /data/diff_ab \
@@ -164,9 +165,34 @@ fastcmp diff --left /data/a --right /data/b -o /data/diff_ab \
 - CSV 里不加引号的空字段和 `\N` 是 NULL，加引号的 `""` 是空串（Spark、pyarrow、DuckDB 写出的 CSV 都是这样）。Hive 文本表在 YAML 里设 `strings_can_be_null: false`，这时只有 `\N` 是 NULL。
 - 嵌套类型（list、struct、map）不比，记在 `summary.json` 的 `columns_skipped`。
 
+### 读写 S3 和 HDFS
+
+`--left`、`--right`、`-o` 都可以写成本地路径、`s3://桶/前缀` 或 `hdfs://...`，可以混用（比如左边 HDFS、右边 S3、结果写本地）。读写都走 Arrow 的文件系统层，读 Parquet/ORC/CSV 和写结果的代码对三种存储完全相同；核心库 nkdiff 不依赖 Arrow，也不知道存储在哪。落盘文件总在本地：输出在本地时放在输出旁边，输出在 S3/HDFS 时放系统临时目录，`--spill-dir` 可以指定。
+
+```
+# S3（或 MinIO 等兼容服务）
+export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=...
+fastcmp diff --left s3://lake/orders/dt=2026-12-18 --right s3://export/orders_20261218 \
+  -o s3://audit/diff/orders_20261218 --s3-endpoint http://minio:9000 --s3-region us-east-1
+
+# HDFS（含 HA：hdfs://nameservice/...；hdfs:///path 用 core-site.xml 的 fs.defaultFS）
+export HADOOP_HOME=/opt/hadoop HADOOP_CONF_DIR=/etc/hadoop/conf JAVA_HOME=/usr/lib/jvm/java-17
+kinit etl@CORP.EXAMPLE                       # 集群开了 Kerberos 时
+fastcmp diff --left hdfs://ns1/warehouse/orders/dt=2026-12-18 --right /data/export/orders.csv \
+  -o hdfs://ns1/audit/diff/orders_20261218
+```
+
+- **S3**：Arrow 的 S3FileSystem（AWS SDK C++）。密钥只从 AWS 的默认来源取：环境变量、`~/.aws/credentials`、实例或容器角色；作业文件里写 `access_key` 会直接报错。地址可以用 `--s3-endpoint`、YAML 的 `storage.s3.endpoint`、环境变量 `AWS_ENDPOINT_URL`，或 URI 参数 `?endpoint_override=host:port&scheme=http`。`s3a://` 当作 `s3://`。
+- **HDFS**：Arrow 的 HadoopFileSystem，底层是 Hadoop 官方的 libhdfs（在进程里起一个 JVM 跑 Hadoop 的 Java 客户端）。所以 Kerberos、NameNode HA、RPC 和数据传输加密、加密区（KMS）、ViewFs 都按集群的 `core-site.xml` / `hdfs-site.xml` 生效，和 Hadoop 自己的客户端一致。运行机器需要 JDK/JRE 和 Hadoop 客户端：设 `HADOOP_HOME`（或 `hadoop` 在 PATH 里），fastcmp 会自己用 `hadoop classpath --glob` 拼出 CLASSPATH（`HADOOP_CONF_DIR` 排在最前）；`ARROW_LIBHDFS_DIR` 可指定 libhdfs.so 的位置。不用 HDFS 时不需要 Java，程序本身也不链接 libhdfs 和 JVM（Arrow 运行时才加载）。写文件的副本数用集群的 `dfs.replication`。YAML 里 `storage.hdfs.user`、`kerberos_ticket_cache`、`conf`（任意 Hadoop 设置）。
+- **结果的提交方式**：本地和 HDFS 先写到同级的 `<输出>.tmp-<id>`，完成后一次改名，输出目录要么是完整结果、要么保持原样（和以前一样）。S3 没有改名操作，直接写在输出前缀下，`_SUCCESS` 最后写；`--overwrite` 时先删旧的 `_SUCCESS` 再删旧文件，所以读 S3 上的结果要以 `_SUCCESS` 为准。任何一种存储，失败的运行都会删掉自己写的东西。
+- 输入目录下以 `.` 或 `_` 开头的文件和目录（`_SUCCESS`、`.crc`、`_temporary/`）会被跳过。
+- 读 Parquet 时每个文件的 footer 只取一次（列出工作单元时并行读取，之后每个行组直接复用），打开文件时带上列表里已知的大小，省掉 S3 上的额外请求。
+
+本机实测（单机回环，数据在页缓存，原文见 `results/remote_storage.txt`）：2000 万行对 2000 万行，输入输出在同一种存储上，本地 8.8～10.6 秒，S3 11.4～12.5 秒，HDFS 13.7～14.8 秒（含约 0.7 秒的 JVM 启动），结果完全一致。为什么 HDFS 选 Arrow 自带的 JNI 客户端而不是 libhdfs3、S3 有没有别的选择，见 `docs/storage_and_iceberg.md`。
+
 ### 构建
 
-需要 C++20 编译器（GCC 11+ 或 Clang 14+）、Arrow C++（含 Parquet、compute、ORC）、yaml-cpp、CLI11、nlohmann-json。
+需要 C++20 编译器（GCC 11+ 或 Clang 14+）、Arrow C++（含 Parquet、compute、ORC；要读写 S3 和 HDFS 时需打开 `ARROW_S3`、`ARROW_HDFS`，Apache 官方的 apt/yum 包和 pyarrow 轮子都已打开，Arrow 20 以后 S3 是单独的 `libarrow_s3`，CMake 会自动链接）、yaml-cpp、CLI11、nlohmann-json。Arrow 没有 S3 或 HDFS 时照样能编，用到对应地址时报错。
 
 ```
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release        # 用系统安装的 Arrow
@@ -182,7 +208,7 @@ cmake --build build -j
 - ARM64 的基础指令集里已有 NEON，用一份代码即可。
 - 哈希和行编码只用整数运算，要求小端字节序（x86-64 和 ARM64 都是），编译时会检查。单元测试 `golden_hashes_are_stable_across_platforms` 固定了一组输入的哈希值，x86-64（GCC、Clang、AVX-512）和 ARM64 上都必须算出同样的数。
 
-在 x86-64 机器上交叉编译 ARM64，并用 qemu 跑测试：
+默认只构建和测试 x86-64；ARM64 在发布前或需要时再按下面的方法交叉编译，并用 qemu 跑测试：
 
 ```
 sudo apt install g++-14-aarch64-linux-gnu qemu-user
@@ -200,6 +226,14 @@ cmake --build build-arm64 && ctest --test-dir build-arm64      # ctest 自动经
 
 ```
 python tests/e2e.py --bin build/fastcmp
+```
+
+- `tests/e2e_remote.py`：S3 和 HDFS 上的 10 个场景，同样用 DuckDB 逐行核对：S3 上的 Parquet 对 Parquet、ORC 对 `.csv.gz`（地址取自 `AWS_ENDPOINT_URL`）、跳过 `_SUCCESS`/`.crc`/`_temporary`、覆盖和失败后不留残余、作业文件里写密钥会报错；HDFS 上的读写和原子覆盖、HDFS 对 S3 输出到本地、NameNode HA（配置两个 NameNode、第一个连不上，客户端自动切到第二个）、失败不留残余；不支持的地址。没配 S3 或 HDFS 时对应的场景跳过。
+
+```
+FASTCMP_S3_ENDPOINT=http://127.0.0.1:8333 FASTCMP_S3_BUCKET=bench AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... \
+FASTCMP_HDFS=hdfs://localhost:9000 HADOOP_HOME=... HADOOP_CONF_DIR=... JAVA_HOME=... \
+python tests/e2e_remote.py --bin build/fastcmp
 ```
 
 ### 速度（2000 万行对 2000 万行，60% 的行有改动，4 核，数据已在页缓存）
