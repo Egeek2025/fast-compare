@@ -7,6 +7,8 @@
 #include <string>
 #include <vector>
 
+#include "storage.h"
+
 namespace fastcmp {
 
 struct CsvOptions {
@@ -30,6 +32,7 @@ struct SideConfig {
 
 struct Config {
   SideConfig left, right;
+  StorageConfig storage;  // S3 / HDFS settings shared by inputs and output
 
   // column matching
   std::string match_by = "name";  // name | position

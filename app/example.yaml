@@ -17,6 +17,14 @@ columns:
     right.ORDER_NO: order_id
   ignore: [etl_time, dt]
   # compare: [order_id, user_id, qty, price]   # only these columns
+# storage:                   # only for s3:// and hdfs:// locations
+#   s3:
+#     endpoint: http://minio:9000   # or AWS_ENDPOINT_URL; keys only from the AWS env/profile/role
+#     region: us-east-1
+#   hdfs:
+#     user: etl                      # when Kerberos is off
+#     kerberos_ticket_cache: /tmp/krb5cc_1000
+#     conf: {dfs.client.socket-timeout: "120000"}
 compare:
   mode: multiset
   trim_strings: false

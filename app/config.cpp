@@ -117,6 +117,23 @@ void load_yaml(const std::string& path, Config& cfg) {
     if (e["partitions"]) cfg.partitions = e["partitions"].as<int>();
     if (e["check_disk"]) cfg.check_disk = e["check_disk"].as<bool>();
   }
+  if (const auto st = root["storage"]) {
+    if (const auto s3 = st["s3"]) {
+      if (s3["endpoint"]) cfg.storage.s3_endpoint = s3["endpoint"].as<std::string>();
+      if (s3["region"]) cfg.storage.s3_region = s3["region"].as<std::string>();
+      for (const char* k : {"access_key", "secret_key", "session_token"})
+        if (s3[k])
+          throw std::invalid_argument(std::string("storage.s3.") + k +
+                                      ": keys are not read from job files; use AWS_ACCESS_KEY_ID / "
+                                      "AWS_SECRET_ACCESS_KEY, ~/.aws/credentials or an instance role");
+    }
+    if (const auto h = st["hdfs"]) {
+      if (h["user"]) cfg.storage.hdfs_user = h["user"].as<std::string>();
+      if (h["kerberos_ticket_cache"]) cfg.storage.hdfs_kerb_ticket = h["kerberos_ticket_cache"].as<std::string>();
+      if (h["conf"])
+        for (const auto& kv : h["conf"]) cfg.storage.hdfs_conf[kv.first.as<std::string>()] = kv.second.as<std::string>();
+    }
+  }
   if (const auto o = root["output"]) {
     if (o["uri"]) cfg.out = o["uri"].as<std::string>();
     if (o["path"]) cfg.out = o["path"].as<std::string>();

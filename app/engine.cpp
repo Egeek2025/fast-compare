@@ -153,7 +153,7 @@ class ParquetPartitionSink : public nkdiff::DiffSink {
   struct Shared {
     const Plan* plan;
     const Config* cfg;
-    std::string data_dir;
+    Location data_dir;  // where part-NNNNN.parquet files go (local, S3 or HDFS)
     std::mutex mu;
     uint64_t files = 0, bytes = 0;
     // Writer settings, decided once by the first file to be written (see decide()).
@@ -277,12 +277,13 @@ class ParquetPartitionSink : public nkdiff::DiffSink {
     std::call_once(sh_.decided, [&] { sh_.decide(*batch); });
     char name[64];
     std::snprintf(name, sizeof name, "/part-%05d.parquet", partition_);
-    std::string path = sh_.data_dir + name;
-    auto file = ok(arrow::io::FileOutputStream::Open(path), "create " + path);
+    const std::string path = sh_.data_dir.path + name;
+    const std::string shown = sh_.data_dir.uri(path);
+    auto file = ok(sh_.data_dir.fs->OpenOutputStream(path), "create " + shown);
     auto table = ok(arrow::Table::FromRecordBatches({batch}), "table");
-    ok(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), file, 1 << 20, sh_.props), "write " + path);
-    ok(file->Close(), "close " + path);
-    const uint64_t bytes = static_cast<uint64_t>(std::filesystem::file_size(path));
+    ok(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), file, 1 << 20, sh_.props), "write " + shown);
+    const uint64_t bytes = static_cast<uint64_t>(ok(file->Tell(), "tell " + shown));
+    ok(file->Close(), "close " + shown);  // on S3 this completes the upload
     std::lock_guard<std::mutex> g(sh_.mu);
     ++sh_.files;
     sh_.bytes += bytes;
@@ -317,7 +318,7 @@ int choose_partitions(const Config& cfg, const Dataset& left, const Dataset& rig
 }
 
 RunResult run_diff(const Config& cfg, const Plan& plan, const Dataset& left, const Dataset& right,
-                   const std::string& spill_dir, const std::string& data_dir) {
+                   const std::string& spill_dir, const Location& data_dir) {
   RunResult res;
   const int threads = cfg.threads > 0 ? cfg.threads : std::max(1u, std::thread::hardware_concurrency());
   res.threads = threads;
@@ -336,7 +337,7 @@ RunResult run_diff(const Config& cfg, const Plan& plan, const Dataset& left, con
   std::vector<Task> tasks;
   const Dataset* ds[2] = {&left, &right};
   for (int s = 0; s < 2; ++s)
-    for (const auto& u : ds[s]->units()) tasks.push_back({s, u});
+    for (const auto& u : ds[s]->units(threads)) tasks.push_back({s, u});
   // Largest first, so the last units to finish are small.
   std::stable_sort(tasks.begin(), tasks.end(), [](const Task& a, const Task& b) { return a.unit.est_bytes > b.unit.est_bytes; });
 
