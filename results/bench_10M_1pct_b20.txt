@@ -1,0 +1,23 @@
+rows per side 10000000, threads 4, changes 10000 ppm, bucket bits 20
+generated in 3.2s: left 990 MB, right 993 MB in memory (columnar)
+edits: 24903 deletes, 25089 updates, 24977 extra duplicates, 25000 inserts
+
+stage 1 hashing, 1 thread: 0.52s for 10000000 rows = 19.1 M rows/s, 1.89 GB/s (chk 76)
+
+full diff, 1 thread(s): 4.78s total (stage 1+2 1.65s, stage 3 3.13s)
+  4.2 M rows/s over both tables
+  buckets mismatched 117782 / 1048576 (11.23%), stage 3 kept 2406684 of 20025074 rows (12.018%), 1 pass(es), 248.5 MB
+  diff: left extra 49990 distinct / 49990 rows, right extra 75063 distinct / 75064 rows, hash collisions 0
+  edit log (upper bound): left 49992, right 75066
+
+full diff, 4 thread(s): 1.74s total (stage 1+2 0.63s, stage 3 1.11s)
+  11.5 M rows/s over both tables
+  buckets mismatched 117782 / 1048576 (11.23%), stage 3 kept 2406684 of 20025074 rows (12.018%), 1 pass(es), 248.5 MB
+  diff: left extra 49990 distinct / 49990 rows, right extra 75063 distinct / 75064 rows, hash collisions 0
+  edit log (upper bound): left 49992, right 75066
+
+full diff, 4 thread(s), stage 1 hashes reused: 1.46s total (stage 1+2 0.62s, stage 3 0.83s)
+  13.7 M rows/s over both tables
+  buckets mismatched 117782 / 1048576 (11.23%), stage 3 kept 2406684 of 20025074 rows (12.018%), 1 pass(es), 248.5 MB
+  diff: left extra 49990 distinct / 49990 rows, right extra 75063 distinct / 75064 rows, hash collisions 0
+  edit log (upper bound): left 49992, right 75066

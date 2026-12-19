@@ -1,0 +1,25 @@
+rows per side 30000000, threads 4, changes 100 ppm, bucket bits 16
+generated in 9.8s: left 2990 MB, right 2990 MB in memory (columnar)
+edits: 710 deletes, 784 updates, 724 extra duplicates, 750 inserts
+
+stage 1 hashing, 1 thread: 1.48s for 30000000 rows = 20.2 M rows/s, 2.02 GB/s (chk e0)
+
+full diff, 1 thread(s): 8.11s total (stage 1+2 3.38s, stage 3 4.72s)
+  7.4 M rows/s over both tables
+  buckets mismatched 3632 / 65536 (5.54%), stage 3 kept 3332050 of 60000764 rows (5.553%), 1 pass(es), 346.1 MB
+  diff: left extra 1494 distinct / 1494 rows, right extra 2258 distinct / 2258 rows, hash collisions 0
+  edit log (upper bound): left 1494, right 2258
+
+full diff, 4 thread(s): 2.13s total (stage 1+2 0.86s, stage 3 1.26s)
+  28.2 M rows/s over both tables
+  buckets mismatched 3632 / 65536 (5.54%), stage 3 kept 3332050 of 60000764 rows (5.553%), 1 pass(es), 346.1 MB
+  diff: left extra 1494 distinct / 1494 rows, right extra 2258 distinct / 2258 rows, hash collisions 0
+  edit log (upper bound): left 1494, right 2258
+
+full diff, 4 thread(s), stage 1 hashes reused: 1.51s total (stage 1+2 0.94s, stage 3 0.57s)
+  39.7 M rows/s over both tables
+  buckets mismatched 3632 / 65536 (5.54%), stage 3 kept 3332050 of 60000764 rows (5.553%), 1 pass(es), 346.1 MB
+  diff: left extra 1494 distinct / 1494 rows, right extra 2258 distinct / 2258 rows, hash collisions 0
+  edit log (upper bound): left 1494, right 2258
+
+peak RSS of the benchmark process (includes both generated tables): 6732 MB

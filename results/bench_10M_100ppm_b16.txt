@@ -1,0 +1,26 @@
+rows per side 10000000, threads 4, changes 100 ppm, bucket bits 16
+generated in 3.3s: left 990 MB, right 990 MB in memory (columnar)
+edits: 234 deletes, 271 updates, 234 extra duplicates, 250 inserts
+
+stage 1 hashing, 1 thread: 0.50s for 10000000 rows = 20.0 M rows/s, 1.98 GB/s (chk 76)
+
+full diff, 1 thread(s): 2.41s total (stage 1+2 1.15s, stage 3 1.26s)
+  8.3 M rows/s over both tables
+  buckets mismatched 1242 / 65536 (1.90%), stage 3 kept 381472 of 20000250 rows (1.907%), 1 pass(es), 39.4 MB
+  diff: left extra 505 distinct / 505 rows, right extra 755 distinct / 755 rows, hash collisions 0
+  edit log (upper bound): left 505, right 755
+
+full diff, 4 thread(s): 0.70s total (stage 1+2 0.33s, stage 3 0.37s)
+  28.5 M rows/s over both tables
+  buckets mismatched 1242 / 65536 (1.90%), stage 3 kept 381472 of 20000250 rows (1.907%), 1 pass(es), 39.4 MB
+  diff: left extra 505 distinct / 505 rows, right extra 755 distinct / 755 rows, hash collisions 0
+  edit log (upper bound): left 505, right 755
+
+full diff, 4 thread(s), stage 1 hashes reused: 0.42s total (stage 1+2 0.33s, stage 3 0.09s)
+  47.1 M rows/s over both tables
+  buckets mismatched 1242 / 65536 (1.90%), stage 3 kept 381472 of 20000250 rows (1.907%), 1 pass(es), 39.4 MB
+  diff: left extra 505 distinct / 505 rows, right extra 755 distinct / 755 rows, hash collisions 0
+  edit log (upper bound): left 505, right 755
+
+naive full hash map diff, 1 thread: 16.04s, 9901458 distinct rows in memory; left 505 rows, right 755 rows
+  library result vs naive exact diff: identical counts
