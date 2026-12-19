@@ -59,7 +59,7 @@ nkdiff-spark 的结果和 GROUP BY 逐行一致（两边各多出 11,994,499 行
 
 ## 速度：1 亿行对 1 亿行（同一台 4 核、15 GB 内存的机器）
 
-数据用 `bench100m/gen.py` 生成，每边 1 亿行 Parquet（3.0 GB 和 3.7 GB），60% 的行有改动，约 1% 是完全重复的行。输出写 zstd Parquet，每次运行前清空页缓存。Spark 4.3.0，local[4]，driver 堆 8 GB，nkdiff 不落盘。
+数据和 `results/fastcmp_100m.txt` 用的是同一个生成脚本 gen.py（脚本本身不在仓库里），每边 1 亿行 Parquet（3.0 GB 和 3.7 GB），60% 的行有改动，约 1% 是完全重复的行。输出写 zstd Parquet，每次运行前清空页缓存。Spark 4.3.0，local[4]，driver 堆 8 GB，nkdiff 不落盘。
 
 | 做法 | 耗时 | 峰值内存 | 磁盘 |
 |---|---|---|---|
@@ -67,6 +67,6 @@ nkdiff-spark 的结果和 GROUP BY 逐行一致（两边各多出 11,994,499 行
 | nkdiff-spark，64 分区 | 124 秒（map 约 49 秒，抵消+写出约 71 秒）；含 Spark 启动 135 秒 | 6.4 GB | shuffle 9.7 GB |
 | nkdiff-spark，256 分区 | 135 秒；含 Spark 启动 144 秒 | 6.2～6.7 GB | shuffle 9.8 GB |
 
-三次结果都用 `bench100m/verify.py` 按生成规则算出的预期结果逐行核对，完全一致：两边各多出 59,991,272 行（左 59,633,211 个不同行，右 59,940,249 个）。峰值内存是进程树的 RSS 合计，磁盘是运行期间根分区多用的最大值。原始记录见 `results/bench_100m.txt`。
+三次结果都用配套的校验脚本 verify.py 按生成规则算出的预期结果逐行核对，完全一致：两边各多出 59,991,272 行（左 59,633,211 个不同行，右 59,940,249 个）。峰值内存是进程树的 RSS 合计，磁盘是运行期间根分区多用的最大值。原始记录见 `results/bench_100m.txt`。
 
 单机上 nkdiff-spark 比 fastcmp 慢约 2 倍，多出来的是 Spark 的 shuffle（排序、压缩、行格式）和行列转换。所以一台机器能跑完时用 fastcmp 更快、更省内存；nkdiff-spark 的用处是把比对分到多台机器上，集群上的速度还没有测过。
