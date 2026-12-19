@@ -65,7 +65,26 @@ struct Config {
   bool dictionary_auto = true;
   std::vector<std::string> dictionary_off, dictionary_on;
   bool overwrite = false;
+
+  // delta / analyze (keyed diff)
+  std::string table;                 // name shown in reports
+  std::vector<std::string> key;      // primary key columns; empty = identity is every compared column
+  std::vector<std::string> exclude;  // names or patterns: not compared, still written (e.g. etl_time, plat_*)
+  std::string on_duplicate = "fail"; // fail | separate | multiset (key mode)
+  bool delete_values = false;        // key mode: deletes keep the old values (default: key-only tombstones)
+  std::string group_by;              // column[:day|:month|:year]: counts per group in the report
+  int checkpoint_days_year1 = 7, checkpoint_days_later = 30, retention_years = 10;
+  double max_read_full = 4.0;
 };
+
+// One table of a multi-table analyze job: its settings and the snapshot pairs to compare.
+struct TableJob {
+  Config cfg;  // left/right unset; filled from pairs
+  std::vector<std::pair<std::string, std::string>> pairs;  // left uri, right uri
+};
+
+// `tables:` of a job file, each on top of `base` (which already holds the file's other settings).
+std::vector<TableJob> load_tables(const std::string& path, const Config& base);
 
 // Loads a YAML file into cfg (fields present in the file only).
 void load_yaml(const std::string& path, Config& cfg);
@@ -74,6 +93,9 @@ void load_yaml(const std::string& path, Config& cfg);
 int64_t parse_size(const std::string& s);
 
 std::vector<std::string> split_list(const std::string& s);
+
+// Shell-style pattern: * any run of characters, ? one character; anything else literal.
+bool glob_match(const std::string& pattern, const std::string& name);
 
 // One character from a setting: "x", "\\t"/"tab", "\\x01", "\\001" or "^A".
 char parse_char(const std::string& s, const std::string& what);

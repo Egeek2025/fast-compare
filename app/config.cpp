@@ -37,6 +37,18 @@ std::vector<std::string> split_list(const std::string& s) {
   return out;
 }
 
+bool glob_match(const std::string& p, const std::string& s) {
+  size_t i = 0, j = 0, star = std::string::npos, mark = 0;
+  while (j < s.size()) {
+    if (i < p.size() && (p[i] == '?' || p[i] == s[j])) { ++i; ++j; }
+    else if (i < p.size() && p[i] == '*') { star = i++; mark = j; }
+    else if (star != std::string::npos) { i = star + 1; j = ++mark; }
+    else return false;
+  }
+  while (i < p.size() && p[i] == '*') ++i;
+  return i == p.size();
+}
+
 char parse_char(const std::string& s, const std::string& what) {
   if (s == "\\t" || s == "tab") return '\t';
   // Escapes for control characters, e.g. Hive's default field delimiter \x01 (\001, ^A).
@@ -80,8 +92,52 @@ void load_side(const YAML::Node& n, SideConfig& side) {
 
 }  // namespace
 
+namespace {
+void load_delta(const YAML::Node& n, Config& cfg) {
+  if (!n) return;
+  if (n["table"]) cfg.table = n["table"].as<std::string>();
+  if (n["name"]) cfg.table = n["name"].as<std::string>();
+  if (n["key"]) cfg.key = n["key"].as<std::vector<std::string>>();
+  if (n["exclude"]) cfg.exclude = n["exclude"].as<std::vector<std::string>>();
+  if (n["ignore"]) cfg.ignore = n["ignore"].as<std::vector<std::string>>();
+  if (n["on_duplicate"]) cfg.on_duplicate = n["on_duplicate"].as<std::string>();
+  if (n["delete_values"]) cfg.delete_values = n["delete_values"].as<bool>();
+  if (n["group_by"]) cfg.group_by = n["group_by"].as<std::string>();
+  if (n["checkpoint_days_year1"]) cfg.checkpoint_days_year1 = n["checkpoint_days_year1"].as<int>();
+  if (n["checkpoint_days_later"]) cfg.checkpoint_days_later = n["checkpoint_days_later"].as<int>();
+  if (n["retention_years"]) cfg.retention_years = n["retention_years"].as<int>();
+  if (n["max_read_full"]) cfg.max_read_full = n["max_read_full"].as<double>();
+  if (n["format"]) cfg.left.format = cfg.right.format = n["format"].as<std::string>();
+}
+}  // namespace
+
+std::vector<TableJob> load_tables(const std::string& path, const Config& base) {
+  YAML::Node root = YAML::LoadFile(path);
+  std::vector<TableJob> jobs;
+  if (!root["tables"]) return jobs;
+  for (const auto& t : root["tables"]) {
+    TableJob j;
+    j.cfg = base;
+    load_delta(t, j.cfg);
+    if (const auto p = t["pairs"])
+      for (const auto& x : p) {
+        if (!x["left"] || !x["right"]) throw std::invalid_argument("tables[].pairs entries need left and right");
+        j.pairs.emplace_back(x["left"].as<std::string>(), x["right"].as<std::string>());
+      }
+    if (j.pairs.empty()) throw std::invalid_argument("table " + j.cfg.table + " has no pairs");
+    jobs.push_back(std::move(j));
+  }
+  return jobs;
+}
+
 void load_yaml(const std::string& path, Config& cfg) {
   YAML::Node root = YAML::LoadFile(path);
+  load_delta(root["delta"], cfg);
+  load_delta(root["analyze"], cfg);
+  if (const auto c = root["columns"]) {
+    if (c["key"]) cfg.key = c["key"].as<std::vector<std::string>>();
+    if (c["exclude"]) cfg.exclude = c["exclude"].as<std::vector<std::string>>();
+  }
   load_side(root["left"], cfg.left);
   load_side(root["right"], cfg.right);
   if (const auto c = root["columns"]) {

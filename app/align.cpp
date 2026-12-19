@@ -187,8 +187,16 @@ Plan build_plan(const Config& cfg, const Dataset& left, const Dataset& right) {
   auto key = [&](const std::string& n) { return cfg.case_insensitive ? lower(n) : n; };
   std::vector<Src> L = renamed(*left.schema(), cfg.rename_left);
   std::vector<Src> R = renamed(*right.schema(), cfg.rename_right);
-  std::set<std::string> ignore;
-  for (const auto& n : cfg.ignore) ignore.insert(key(n));
+  // Ignore entries are names or glob patterns (plat_*, *_etl_?).
+  struct IgnoreSet {
+    std::vector<std::string> pats;
+    size_t count(const std::string& name) const {
+      for (const auto& p : pats)
+        if (glob_match(p, name)) return 1;
+      return 0;
+    }
+  } ignore;
+  for (const auto& n : cfg.ignore) ignore.pats.push_back(key(n));
 
   // Pair columns.
   std::vector<std::pair<int, int>> pairs;  // indexes into L, R
