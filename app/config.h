@@ -48,12 +48,19 @@ struct Config {
   int threads = 0;                             // 0 = all cores
   int64_t memory_limit = int64_t{4} << 30;     // bytes
   std::string spill_dir;                       // empty = <out>.spill-<run id>
+  std::string spill_compression = "none";      // none | lz4
   int partitions = 0;                          // 0 = automatic, else power of two
   bool check_disk = true;
 
   // output
   std::string out;
   std::string compression = "zstd";
+  // Parquet dictionary encoding of output columns. With dictionary_auto, the first
+  // file written samples its rows and turns dictionary encoding off for columns where
+  // more than half the sampled values are distinct; all files then use that choice.
+  // dictionary_off / dictionary_on name output columns and override the sample.
+  bool dictionary_auto = true;
+  std::vector<std::string> dictionary_off, dictionary_on;
   bool overwrite = false;
 };
 

@@ -65,7 +65,8 @@ void write_json(const fs::path& p, const nlohmann::json& j) {
 struct Cli {
   std::string config;
   std::string left, left_format, right, right_format, out;
-  std::string compare, ignore, rename, memory, spill, compression;
+  std::string compare, ignore, rename, memory, spill, compression, spill_compression, dict_off, dict_on;
+  bool no_auto_dict = false;
   std::string left_delim, right_delim;
   int threads = -1, partitions = -1;
   bool overwrite = false, case_insensitive = false, by_position = false, trim = false, empty_null = false;
@@ -123,6 +124,12 @@ void apply(const Cli& o, Config& cfg) {
   if (!o.memory.empty()) cfg.memory_limit = fastcmp::parse_size(o.memory);
   if (!o.spill.empty()) cfg.spill_dir = o.spill;
   if (!o.compression.empty()) cfg.compression = o.compression;
+  if (!o.spill_compression.empty()) cfg.spill_compression = o.spill_compression;
+  if (!o.dict_off.empty()) cfg.dictionary_off = fastcmp::split_list(o.dict_off);
+  if (!o.dict_on.empty()) cfg.dictionary_on = fastcmp::split_list(o.dict_on);
+  if (o.no_auto_dict) cfg.dictionary_auto = false;
+  if (cfg.spill_compression != "none" && cfg.spill_compression != "lz4")
+    throw std::invalid_argument("spill compression must be none or lz4");
   if (o.overwrite) cfg.overwrite = true;
   if (o.no_disk_check) cfg.check_disk = false;
   if (!cfg.csv_as_strings && cfg.left.format == "csv" && cfg.right.format == "csv")
@@ -158,7 +165,8 @@ int cmd_diff(const Config& cfg) {
   fs::create_directories(spill);
 
   try {
-    const int64_t need = fastcmp::estimate_spill_bytes(*left, *right);
+    // LZ4 spill files are about half the size (measured ratio 2.0 on mixed columns).
+    const int64_t need = fastcmp::estimate_spill_bytes(*left, *right) / (cfg.spill_compression == "lz4" ? 2 : 1);
     const int64_t avail = free_bytes(spill);
     if (cfg.check_disk && avail >= 0) {
       if (avail < need / 2)
@@ -186,7 +194,7 @@ int cmd_diff(const Config& cfg) {
     summary["right"] = {{"uri", cfg.right.uri}, {"format", fastcmp::format_name(right->format())}, {"files", files_json(*right)}};
     summary["options"] = {{"compare", cfg.compare}, {"ignore", cfg.ignore}, {"case_insensitive", cfg.case_insensitive},
                           {"match_by", cfg.match_by}, {"trim_strings", cfg.trim_strings},
-                          {"empty_as_null", cfg.empty_as_null}, {"compression", cfg.compression},
+                          {"empty_as_null", cfg.empty_as_null}, {"compression", cfg.compression}, {"spill_compression", cfg.spill_compression}, {"dictionary_auto", cfg.dictionary_auto},
                           {"memory_limit", cfg.memory_limit}};
     summary["columns_skipped"] = plan.skipped;
     write_json(tmp / "summary.json", summary);
@@ -229,6 +237,12 @@ int main(int argc, char** argv) {
   diff->add_option("--partitions", o.partitions, "spill partitions, a power of two (default: automatic)");
   diff->add_option("--spill-dir", o.spill, "directory for temporary spill files (default: next to the output)");
   diff->add_option("--compression", o.compression, "zstd | snappy | gzip | lz4 | none (default zstd)");
+  diff->add_option("--dictionary-off", o.dict_off, "output columns written without dictionary encoding, comma separated");
+  diff->add_option("--dictionary-on", o.dict_on, "output columns that always keep dictionary encoding, comma separated");
+  diff->add_flag("--no-auto-dictionary", o.no_auto_dict,
+                 "do not sample the output to turn dictionary encoding off for high-cardinality columns");
+  diff->add_option("--spill-compression", o.spill_compression,
+                   "none | lz4 (default none): lz4 halves spill files, costs ~2 core-seconds per GB spilled");
   diff->add_flag("--overwrite", o.overwrite, "replace an existing output directory");
   diff->add_flag("--no-disk-check", o.no_disk_check, "skip the free-space check for spill files");
   auto* schema = app.add_subcommand("schema", "show how the two sides' columns are matched and compared");

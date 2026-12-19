@@ -37,6 +37,11 @@
 
 namespace nkdiff {
 
+enum class SpillCompression : uint8_t {
+  None,  // write rows as they are (fastest on a machine with few cores and a fast disk)
+  LZ4,   // LZ4 blocks: spill files about half the size, ~2 core-seconds more CPU per GB spilled
+};
+
 struct SpillDiffOptions {
   // Directory for partition files; it must exist. Empty: keep partitions in memory.
   std::string spill_dir;
@@ -52,6 +57,8 @@ struct SpillDiffOptions {
   // before cancelling, so a sub-partition's rows and hash table stay in cache. Each
   // thread then holds two copies of its current partition (as read and regrouped).
   size_t sub_partition_bytes = 512 << 10;
+  // Compression of partition files (ignored when partitions are kept in memory).
+  SpillCompression compression = SpillCompression::None;
 };
 
 struct SpillDiffStats {
@@ -59,7 +66,8 @@ struct SpillDiffStats {
   uint64_t diff_rows[2] = {0, 0};      // extra copies per side
   uint64_t diff_distinct[2] = {0, 0};  // distinct differing rows per side
   uint64_t hash_collisions = 0;        // equal hashes, different rows (handled exactly)
-  uint64_t spill_bytes = 0;            // bytes written to partitions
+  uint64_t spill_bytes = 0;            // bytes written to partitions (after compression)
+  uint64_t spill_raw_bytes = 0;        // the same rows before compression
   int partitions = 0;
   double seconds_finish = 0;
 };
@@ -109,7 +117,8 @@ class SpillDiff {
 
   const Schema& schema() const { return schema_; }
   const SpillDiffOptions& options() const { return opts_; }
-  uint64_t spill_bytes() const;
+  uint64_t spill_bytes() const;      // stored so far (after compression)
+  uint64_t spill_raw_bytes() const;  // the same rows before compression
 
  private:
   struct Store;

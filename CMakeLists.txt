@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(fast_compare CXX)
+project(fast_compare C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -19,8 +19,10 @@ add_library(nkdiff
   src/cancel.cpp
   src/sink.cpp
   src/diff.cpp
-  src/spill_diff.cpp)
-target_include_directories(nkdiff PUBLIC include)
+  src/spill_diff.cpp
+  third_party/lz4/lz4.c)
+target_include_directories(nkdiff PUBLIC include PRIVATE third_party/lz4)
+set_source_files_properties(third_party/lz4/lz4.c PROPERTIES COMPILE_OPTIONS "-O3")
 target_compile_options(nkdiff PRIVATE -Wall -Wextra -O3)
 if(NKDIFF_NATIVE)
   target_compile_options(nkdiff PRIVATE -march=native)

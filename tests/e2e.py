@@ -256,9 +256,10 @@ def random_many_partitions():
     write_parquet(rt, f"{root}/r", parts=3, row_group=33_333)
     sel = "SELECT k, v, f, s, b, dt FROM {}"
     exp_l, exp_r = oracle(sel.format("l"), sel.format("r"), {"l": lt, "r": rt})
-    for parts, threads in [(1, 1), (4, 2), (256, 4), (0, 4)]:
-        out = f"{root}/out{parts}_{threads}"
-        args = ["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", out, "-t", str(threads)]
+    for parts, threads, spill in [(1, 1, "none"), (4, 2, "lz4"), (256, 4, "none"), (0, 4, "none"), (0, 3, "lz4")]:
+        out = f"{root}/out{parts}_{threads}_{spill}"
+        args = ["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", out, "-t", str(threads),
+                "--spill-compression", spill]
         if parts:
             args += ["--partitions", str(parts)]
         run(args, expect_exit=1)
@@ -493,6 +494,42 @@ columns: {{match_by: position}}
 output: {{path: {root}/o2}}
 """)
     run(["diff", "--config", f"{root}/job.yaml"], expect_exit=0)
+
+
+@case
+def output_dictionary_choice():
+    """High-cardinality output columns are written without dictionary encoding; overrides win."""
+    n = 20000
+    left = pa.table({"uid": pa.array(range(n), pa.int64()),                    # all distinct
+                     "grp": pa.array([f"g{i % 7}" for i in range(n)]),        # 7 values
+                     "txt": pa.array([f"row {i}" for i in range(n)])})        # all distinct
+    right = pa.table({"uid": pa.array(range(n, 2 * n), pa.int64()), "grp": left["grp"],
+                      "txt": pa.array([f"row {i} r" for i in range(n)])})
+    root = d("dict")
+    write_parquet(left, f"{root}/l")
+    write_parquet(right, f"{root}/r")
+
+    def encodings(out):
+        f = sorted(os.listdir(f"{out}/diff"))[0]
+        md = pq.ParquetFile(f"{out}/diff/{f}").metadata.row_group(0)
+        return {md.column(i).path_in_schema: ("RLE_DICTIONARY" in md.column(i).encodings) for i in range(md.num_columns)}
+
+    base = ["diff", "--left", f"{root}/l", "--right", f"{root}/r", "--partitions", "1"]
+    run(base + ["-o", f"{root}/auto"], expect_exit=1)
+    s = json.load(open(f"{root}/auto/summary.json"))
+    check("auto", s["output"]["dictionary_off"] == ["txt", "uid"], str(s["output"]))
+    e = encodings(f"{root}/auto")
+    check("auto", not e["uid"] and not e["txt"] and e["grp"], str(e))
+    run(base + ["-o", f"{root}/manual", "--dictionary-on", "txt", "--dictionary-off", "grp"], expect_exit=1)
+    e = encodings(f"{root}/manual")
+    check("manual", e["txt"] and not e["grp"] and not e["uid"], str(e))
+    run(base + ["-o", f"{root}/noauto", "--no-auto-dictionary"], expect_exit=1)
+    e = encodings(f"{root}/noauto")
+    check("noauto", e["uid"] and e["txt"] and e["grp"], str(e))
+    run(base + ["-o", f"{root}/bad", "--dictionary-off", "nope"], expect_exit=2)
+    exp = oracle("SELECT uid, grp, txt FROM l", "SELECT uid, grp, txt FROM r", {"l": left, "r": right})
+    for o in ("auto", "manual", "noauto"):
+        compare_with_oracle(f"{root}/{o}", *exp)
 
 
 def main():

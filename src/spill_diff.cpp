@@ -12,6 +12,7 @@
 #include <thread>
 
 #include "nkdiff/encode.h"
+#include "lz4.h"
 
 namespace nkdiff {
 
@@ -62,8 +63,8 @@ void parallel_for(size_t n, int threads, Fn fn) {
 struct Scratch {
   struct E { uint64_t h; const char* p; uint32_t len; int64_t net; };
   struct D { const char* p; uint32_t len; int64_t net; };
-  std::unique_ptr<char[]> a, b;  // partition as read; partition regrouped by sub-partition
-  size_t a_cap = 0, b_cap = 0;
+  std::unique_ptr<char[]> a, b, c;  // partition as read; regrouped by sub-partition; compressed file
+  size_t a_cap = 0, b_cap = 0, c_cap = 0;
   std::string mem;               // in-memory mode: the partition's own buffer
   std::vector<E> table;
   std::vector<D> diffs;
@@ -97,15 +98,19 @@ struct SpillDiff::Store {
     FILE* f = nullptr;
     std::string path;
     std::string mem;  // in-memory mode
-    uint64_t bytes = 0;
+    uint64_t bytes = 0;  // stored (compressed) bytes
+    uint64_t raw = 0;    // row records before compression
   };
   bool in_memory;
+  bool lz4 = false;
   std::vector<Part> parts;
   std::atomic<uint64_t> rows_in[2] = {0, 0};
   std::atomic<int> open_feeders{0};
   bool finished = false;
 
-  Store(const std::string& dir, int n) : in_memory(dir.empty()), parts(static_cast<size_t>(n)) {
+  // Compressed file layout: blocks of [u32 raw length][u32 compressed length][LZ4 block].
+  Store(const std::string& dir, int n, SpillCompression c)
+      : in_memory(dir.empty()), lz4(!dir.empty() && c == SpillCompression::LZ4), parts(static_cast<size_t>(n)) {
     for (int p = 0; p < n; ++p) parts[static_cast<size_t>(p)].path = dir + "/nkdiff-p" + std::to_string(p) + ".spill";
   }
   ~Store() {
@@ -116,6 +121,20 @@ struct SpillDiff::Store {
   }
   void append(int i, const std::string& buf) {
     Part& p = parts[static_cast<size_t>(i)];
+    const char* data = buf.data();
+    size_t size = buf.size();
+    thread_local std::string cbuf;  // compressed outside the partition's lock
+    if (lz4) {
+      if (buf.size() > static_cast<size_t>(LZ4_MAX_INPUT_SIZE)) throw std::runtime_error("spill block too large for LZ4");
+      const int raw = static_cast<int>(buf.size());
+      cbuf.resize(8 + static_cast<size_t>(LZ4_compressBound(raw)));
+      const int c = LZ4_compress_default(buf.data(), cbuf.data() + 8, raw, static_cast<int>(cbuf.size() - 8));
+      if (c <= 0) throw std::runtime_error("LZ4 compression failed");
+      const uint32_t hdr[2] = {static_cast<uint32_t>(raw), static_cast<uint32_t>(c)};
+      std::memcpy(cbuf.data(), hdr, 8);
+      data = cbuf.data();
+      size = 8 + static_cast<size_t>(c);
+    }
     std::lock_guard<std::mutex> g(p.mu);
     if (in_memory) {
       p.mem.append(buf);
@@ -124,10 +143,11 @@ struct SpillDiff::Store {
         p.f = std::fopen(p.path.c_str(), "wb");
         if (!p.f) throw std::runtime_error("cannot create spill file " + p.path);
       }
-      if (std::fwrite(buf.data(), 1, buf.size(), p.f) != buf.size())
+      if (std::fwrite(data, 1, size, p.f) != size)
         throw std::runtime_error("write to " + p.path + " failed (disk full?)");
     }
-    p.bytes += buf.size();
+    p.bytes += size;
+    p.raw += buf.size();
   }
   void close_files() {
     for (auto& p : parts)
@@ -140,22 +160,38 @@ struct SpillDiff::Store {
   // Returns the partition's bytes (n of them) in `sc`'s buffers and drops the file.
   const char* load(int i, Scratch& sc, size_t& n) {
     Part& p = parts[static_cast<size_t>(i)];
-    n = p.bytes;
+    n = p.raw;
     if (n == 0) return nullptr;
     if (in_memory) {
       sc.mem.clear();
       sc.mem.swap(p.mem);
-      p.bytes = 0;
+      p.bytes = p.raw = 0;
       return sc.mem.data();
     }
     char* buf = Scratch::ensure(sc.a, sc.a_cap, n);
+    char* file = lz4 ? Scratch::ensure(sc.c, sc.c_cap, p.bytes) : buf;
     FILE* f = std::fopen(p.path.c_str(), "rb");
     if (!f) throw std::runtime_error("cannot open " + p.path);
-    size_t got = std::fread(buf, 1, n, f);
+    size_t got = std::fread(file, 1, p.bytes, f);
     std::fclose(f);
-    if (got != n) throw std::runtime_error("short read of " + p.path);
+    if (got != p.bytes) throw std::runtime_error("short read of " + p.path);
+    if (lz4) {
+      size_t in = 0, out = 0;
+      while (in < p.bytes) {
+        uint32_t hdr[2];
+        if (p.bytes - in < 8) throw std::runtime_error("corrupt spill file " + p.path);
+        std::memcpy(hdr, file + in, 8);
+        in += 8;
+        if (hdr[1] > p.bytes - in || hdr[0] > n - out) throw std::runtime_error("corrupt spill file " + p.path);
+        const int d = LZ4_decompress_safe(file + in, buf + out, static_cast<int>(hdr[1]), static_cast<int>(hdr[0]));
+        if (d != static_cast<int>(hdr[0])) throw std::runtime_error("corrupt spill file " + p.path);
+        in += hdr[1];
+        out += hdr[0];
+      }
+      if (out != n) throw std::runtime_error("corrupt spill file " + p.path);
+    }
     std::remove(p.path.c_str());
-    p.bytes = 0;
+    p.bytes = p.raw = 0;
     return buf;
   }
 };
@@ -164,7 +200,7 @@ SpillDiff::SpillDiff(Schema schema, SpillDiffOptions opts) : schema_(std::move(s
   const int n = opts_.partitions;
   if (n < 1 || n > (1 << 20) || (n & (n - 1))) throw std::invalid_argument("partitions must be a power of two");
   while ((1 << pbits_) < n) ++pbits_;
-  store_ = std::make_unique<Store>(opts_.spill_dir, n);
+  store_ = std::make_unique<Store>(opts_.spill_dir, n, opts_.compression);
 }
 
 SpillDiff::~SpillDiff() = default;
@@ -172,6 +208,12 @@ SpillDiff::~SpillDiff() = default;
 uint64_t SpillDiff::spill_bytes() const {
   uint64_t n = 0;
   for (const auto& p : store_->parts) n += p.bytes;
+  return n;
+}
+
+uint64_t SpillDiff::spill_raw_bytes() const {
+  uint64_t n = 0;
+  for (const auto& p : store_->parts) n += p.raw;
   return n;
 }
 
@@ -288,6 +330,7 @@ SpillDiffStats SpillDiff::run_finish(
   res.rows_in[0] = st.rows_in[0];
   res.rows_in[1] = st.rows_in[1];
   res.spill_bytes = spill_bytes();
+  res.spill_raw_bytes = spill_raw_bytes();
   const double t0 = now();
   std::mutex stat_mu;
 

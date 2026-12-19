@@ -536,6 +536,7 @@ TEST(spill_diff_randomized_against_reference) {
     o.sub_partition_bytes = subs[rng() % 4];
     std::string dir;
     if (iter % 2) o.spill_dir = dir = make_temp_dir();
+    if (rng() % 2) o.compression = SpillCompression::LZ4;
     SpillDiff d(s, o);
     feed_spill(d, s, left, right, 1 + static_cast<int>(rng() % 4), 1 + rng() % 64);
     MemorySink sink;
@@ -570,16 +571,19 @@ TEST(spill_diff_large_partitions_with_sub_partitioning) {
     right.push_back(r);
     if (op == 9) right.push_back(r);
   }
-  for (int mode = 0; mode < 2; ++mode) {
+  for (int mode = 0; mode < 3; ++mode) {
     SpillDiffOptions o;
     o.partitions = 2;
     o.threads = 2;
     std::string dir;
     if (mode) o.spill_dir = dir = make_temp_dir();
+    if (mode == 2) o.compression = SpillCompression::LZ4;
     SpillDiff d(s, o);
     feed_spill(d, s, left, right, 3, 4096);
     MemorySink sink;
-    d.finish(sink);
+    SpillDiffStats st = d.finish(sink);
+    if (mode == 1) CHECK(st.spill_bytes == st.spill_raw_bytes);
+    if (mode == 2) CHECK(st.spill_bytes < st.spill_raw_bytes / 2 + st.spill_raw_bytes / 4);  // repetitive rows compress
     bool dup = false;
     CHECK(sink_to_net(s, sink, &dup) == reference_diff(s, left, right));
     CHECK(!dup);

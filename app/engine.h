@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "align.h"
 #include "config.h"
@@ -19,9 +20,11 @@ struct RunResult {
   uint64_t diff_rows[2] = {0, 0};      // sum of extra copies per side
   uint64_t diff_distinct[2] = {0, 0};  // distinct differing rows per side
   uint64_t hash_collisions = 0;
-  uint64_t spill_bytes = 0;
+  uint64_t spill_bytes = 0;      // on disk
+  uint64_t spill_raw_bytes = 0;  // before compression
   uint64_t out_files = 0;
   uint64_t out_bytes = 0;
+  std::vector<std::string> dictionary_off;  // output columns written without dictionary encoding
   int partitions = 0;
   int threads = 0;
   double seconds_scan = 0, seconds_cancel_write = 0;

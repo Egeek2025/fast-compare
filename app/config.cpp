@@ -113,6 +113,7 @@ void load_yaml(const std::string& path, Config& cfg) {
     if (e["threads"]) cfg.threads = e["threads"].as<int>();
     if (e["memory_limit"]) cfg.memory_limit = parse_size(e["memory_limit"].as<std::string>());
     if (e["spill_dir"]) cfg.spill_dir = e["spill_dir"].as<std::string>();
+    if (e["spill_compression"]) cfg.spill_compression = e["spill_compression"].as<std::string>();
     if (e["partitions"]) cfg.partitions = e["partitions"].as<int>();
     if (e["check_disk"]) cfg.check_disk = e["check_disk"].as<bool>();
   }
@@ -123,6 +124,11 @@ void load_yaml(const std::string& path, Config& cfg) {
       throw std::invalid_argument("only output.format: parquet is available in this version");
     if (o["compression"]) cfg.compression = o["compression"].as<std::string>();
     if (o["overwrite"]) cfg.overwrite = o["overwrite"].as<bool>();
+    if (const auto d = o["dictionary"]) {
+      if (d["auto"]) cfg.dictionary_auto = d["auto"].as<bool>();
+      if (d["off"]) cfg.dictionary_off = d["off"].as<std::vector<std::string>>();
+      if (d["on"]) cfg.dictionary_on = d["on"].as<std::vector<std::string>>();
+    }
   }
 }
 

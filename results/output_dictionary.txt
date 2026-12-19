@@ -1,0 +1,13 @@
+Automatic dictionary choice for output columns (default on; --no-auto-dictionary = previous behaviour).
+Same binary and machine, 4 cores, 60% of rows changed, zstd Parquet output.
+The first file written samples up to 65,536 rows; columns with more than half distinct values are
+written without dictionary encoding (here: order_id, user_id, price, note, ts). One sample, shared by all files.
+
+20M vs 20M rows (warm), 3 alternating runs:
+  old : cancel+write 5.3 6.0 5.9 s, CPU 32.1 34.8 35.3 s, output 0.54 GB
+  auto: cancel+write 4.9 5.1 4.8 s, CPU 31.7 32.3 30.6 s, output 0.53 GB
+100M vs 100M rows (page cache dropped), 2 alternating runs:
+  old : cancel+write 28.0 29.0 s, CPU 170.6 191.6 s, output 2.71 GB
+  auto: cancel+write 26.7 26.4 s, CPU 173.0 167.2 s, output 2.69 GB
+  auto result checked with verify.py: exact match.
+Read+spill varied 21.9-26.7 s between runs of the same binary (machine noise), so compare cancel+write.

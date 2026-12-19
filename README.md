@@ -72,7 +72,7 @@ XOR 会把成对的相同哈希抵消掉。例如左表 `{A, A}`、右表 `{B, B
 
 ## 测试
 
-`./build/nkdiff_tests`：26 个用例、692 项检查全部通过；ASan + UBSan 构建下也全部通过。覆盖：
+`./build/nkdiff_tests`：26 个用例、696 项检查全部通过；ASan + UBSan 构建下也全部通过。覆盖：
 
 * NULL / 空串 / 0 / 字符串 `'NULL'` 互不相同；列顺序、字符串边界、字符串长度
 * 浮点 `-0.0` 与 NaN 的规范化；分批方式不影响哈希；行编码可还原
@@ -128,6 +128,8 @@ nkdiff::SpillDiffStats st = d.finish([&](int partition) { return make_my_sink(pa
 
 抵消时每个分区读回后，先按哈希的下几位重新分成约 512 KB 的小块（可用 `sub_partition_bytes` 调），逐块建哈希表抵消，这样表和行数据都在 CPU 缓存里；差异行也按块顺序交给输出。每个线程的大缓冲区不清零、跨分区复用。1 亿行时抵消加写出快约 28%，代价是每个线程多一份分区大小的内存（实测峰值从 1.9 GB 到 2.1 GB）。
 
+落盘文件可以用 LZ4 压缩（`compression = SpillCompression::LZ4`，fastcmp 用 `--spill-compression lz4`，默认关闭）：落盘约减半（1 亿行 21.6 GB 降到 10.6 GB），但多用约 24% 的 CPU，4 核机器上慢约 16%。本地盘紧张，或核数多、磁盘是瓶颈时再打开。LZ4 源码在 `third_party/lz4`（BSD 2-Clause），不需要系统库。
+
 输出对象实现 `DiffSink`：`begin()`、`reserve(行数)`、每个差异行一次 `on_row(侧, 份数, 编码后的行)`、`finish()`。编码后的行可以用 `decode_row()` 还原，也可以像 fastcmp 那样直接解码进自己的列缓冲。
 
 ## fastcmp 命令行工具（第一期）
@@ -147,6 +149,8 @@ fastcmp diff --left /data/a --right /data/b -o /data/diff_ab \
 - `summary.json`：行数、差异行数、各阶段耗时、输入文件清单（大小和修改时间）、所用选项、跳过的列。
 - `schema.json`：每列两侧的原始类型、统一后的比对类型和规则。
 - `_SUCCESS`：写完的标记。先写到同级的临时目录，完成后一次改名，所以看到目录就说明结果完整。
+
+输出编码：第一个写出的文件抽样最多 65,536 行，不同值超过一半的列（如订单号、时间戳）不用字典编码，所有文件共用这个结果，写进 `summary.json` 的 `output.dictionary_off`。1 亿行时抵消加写出快约 7%，文件略小。`--dictionary-off a,b`、`--dictionary-on c` 手动指定，优先于抽样；`--no-auto-dictionary` 关掉抽样。
 
 常用选项：`--compare a,b,c` 只比这些列；`--ignore` 排除非业务列；`--rename right.ORDER_ID=order_id`；`--by-position` 按列位置配对；`--trim-strings`、`--empty-as-null`；`--left-delimiter '|'`、`--right-delimiter '\x01'`；`--memory 8GB` 决定分区数；`--spill-dir` 指定落盘目录；`--overwrite`。复杂的比对可以写成 YAML，用 `--config job.yaml`，样例见 `app/example.yaml`。
 
@@ -191,7 +195,7 @@ cmake --build build-arm64 && ctest --test-dir build-arm64      # ctest 自动经
 
 ### 测试
 
-- `tests/e2e.py`：13 个端到端场景，每个都用 DuckDB 的 `EXCEPT ALL` 逐行核对：各种类型和边界值（NULL、空串、NaN、-0.0、decimal 精度、时间戳单位和时区、重复行）、20 万行随机数据配不同分区数和线程数、Parquet 对 CSV、CSV 对 CSV、ORC 对 Parquet、两边一致、列选项、字符串选项、嵌套列、覆盖输出、错误输入、YAML、CSV 的 NULL 约定。在 AddressSanitizer 和 UBSan 下也全部通过。
+- `tests/e2e.py`：14 个端到端场景，每个都用 DuckDB 的 `EXCEPT ALL` 逐行核对：各种类型和边界值（NULL、空串、NaN、-0.0、decimal 精度、时间戳单位和时区、重复行）、20 万行随机数据配不同分区数和线程数、Parquet 对 CSV、CSV 对 CSV、ORC 对 Parquet、两边一致、列选项、字符串选项、嵌套列、覆盖输出、错误输入、YAML、CSV 的 NULL 约定。在 AddressSanitizer 和 UBSan 下也全部通过。
 
 ```
 python tests/e2e.py --bin build/fastcmp

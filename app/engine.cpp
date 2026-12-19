@@ -1,5 +1,6 @@
 #include "engine.h"
 
+#include <arrow/compute/api.h>
 #include <arrow/io/api.h>
 #include <parquet/arrow/writer.h>
 #include <parquet/properties.h>
@@ -12,6 +13,7 @@
 #include <filesystem>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <thread>
 
@@ -150,10 +152,39 @@ class ParquetPartitionSink : public nkdiff::DiffSink {
  public:
   struct Shared {
     const Plan* plan;
-    std::shared_ptr<parquet::WriterProperties> props;
+    const Config* cfg;
     std::string data_dir;
     std::mutex mu;
     uint64_t files = 0, bytes = 0;
+    // Writer settings, decided once by the first file to be written (see decide()).
+    std::once_flag decided;
+    std::shared_ptr<parquet::WriterProperties> props;
+    std::vector<std::string> dictionary_off;
+
+    // Samples up to kSample rows of `batch` (rows arrive in hash order, so the head of
+    // any partition is an unbiased sample) and builds the writer properties.
+    void decide(const arrow::RecordBatch& batch) {
+      constexpr int64_t kSample = 65536;
+      std::set<std::string> off(cfg->dictionary_off.begin(), cfg->dictionary_off.end());
+      const std::set<std::string> on(cfg->dictionary_on.begin(), cfg->dictionary_on.end());
+      if (cfg->dictionary_auto) {
+        const int64_t n = std::min<int64_t>(batch.num_rows(), kSample);
+        for (const auto& c : plan->cols) {
+          if (on.count(c.name) || off.count(c.name) || c.nk == nkdiff::Type::Bool) continue;
+          auto col = batch.GetColumnByName(c.name)->Slice(0, n);
+          const int64_t values = col->length() - col->null_count();
+          if (values < 1000) continue;  // too few to judge; keep the default
+          auto d = ok(arrow::compute::CallFunction("count_distinct", {col}), "count_distinct");
+          const int64_t distinct = std::static_pointer_cast<arrow::Int64Scalar>(d.scalar())->value;
+          if (distinct * 2 > values) off.insert(c.name);
+        }
+      }
+      parquet::WriterProperties::Builder b;
+      b.compression(codec_of(cfg->compression))->max_row_group_length(1 << 20);
+      for (const auto& name : off) b.disable_dictionary(name);
+      props = b.build();
+      dictionary_off.assign(off.begin(), off.end());
+    }
   };
   ParquetPartitionSink(Shared& sh, int partition) : sh_(sh), partition_(partition) {}
 
@@ -243,6 +274,7 @@ class ParquetPartitionSink : public nkdiff::DiffSink {
     for (size_t c = 0; c < oc_.size(); ++c) arrays.push_back(phys_to_canon(plan.cols[c], fastcmp::finish(oc_[c], n_)));
     oc_.clear();
     auto batch = arrow::RecordBatch::Make(plan.out_schema, n_, arrays);
+    std::call_once(sh_.decided, [&] { sh_.decide(*batch); });
     char name[64];
     std::snprintf(name, sizeof name, "/part-%05d.parquet", partition_);
     std::string path = sh_.data_dir + name;
@@ -293,6 +325,7 @@ RunResult run_diff(const Config& cfg, const Plan& plan, const Dataset& left, con
 
   nkdiff::SpillDiffOptions opts;
   opts.spill_dir = spill_dir;
+  opts.compression = cfg.spill_compression == "lz4" ? nkdiff::SpillCompression::LZ4 : nkdiff::SpillCompression::None;
   opts.partitions = res.partitions;
   opts.threads = threads;  // fixed default hash seed: hashes are stable across runs and machines
   nkdiff::SpillDiff diff(plan.nk_schema, opts);
@@ -333,10 +366,14 @@ RunResult run_diff(const Config& cfg, const Plan& plan, const Dataset& left, con
   // ---- cancel each partition and write its diff ----------------------------------
   ParquetPartitionSink::Shared shared;
   shared.plan = &plan;
-  shared.props = parquet::WriterProperties::Builder()
-                     .compression(codec_of(cfg.compression))
-                     ->max_row_group_length(1 << 20)
-                     ->build();
+  shared.cfg = &cfg;
+  codec_of(cfg.compression);  // reject an unknown codec before any work
+  for (const auto* list : {&cfg.dictionary_off, &cfg.dictionary_on})
+    for (const auto& name : *list) {
+      bool found = false;
+      for (const auto& c : plan.cols) found |= c.name == name;
+      if (!found) throw std::invalid_argument("dictionary setting names '" + name + "', which is not an output column");
+    }
   shared.data_dir = data_dir;
   nkdiff::SpillDiffStats st =
       diff.finish([&](int p) { return std::make_unique<ParquetPartitionSink>(shared, p); });
@@ -348,8 +385,10 @@ RunResult run_diff(const Config& cfg, const Plan& plan, const Dataset& left, con
   }
   res.hash_collisions = st.hash_collisions;
   res.spill_bytes = st.spill_bytes;
+  res.spill_raw_bytes = st.spill_raw_bytes;
   res.out_files = shared.files;
   res.out_bytes = shared.bytes;
+  res.dictionary_off = shared.dictionary_off;
   res.seconds_cancel_write = st.seconds_finish;
   return res;
 }
@@ -360,7 +399,8 @@ nlohmann::json RunResult::to_json() const {
           {"diff_distinct_rows", {{"left_extra", diff_distinct[0]}, {"right_extra", diff_distinct[1]}}},
           {"hash_collisions", hash_collisions},
           {"spill_bytes", spill_bytes},
-          {"output", {{"files", out_files}, {"bytes", out_bytes}}},
+          {"spill_raw_bytes", spill_raw_bytes},
+          {"output", {{"files", out_files}, {"bytes", out_bytes}, {"dictionary_off", dictionary_off}}},
           {"partitions", partitions},
           {"threads", threads},
           {"seconds", {{"read_hash_spill", seconds_scan}, {"cancel_write", seconds_cancel_write}}}};

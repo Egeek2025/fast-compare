@@ -1,0 +1,17 @@
+LZ4 spill compression (--spill-compression lz4, default off), same machine (4 cores), 60% of rows changed.
+
+Codec on a real 135 MB spill partition, one core, 64 KB blocks:
+  lz4    ratio 2.01, compress 543-571 MB/s, decompress 3.4 GB/s
+  zstd-1 ratio 2.62, compress 304 MB/s,     decompress 860 MB/s
+
+20M vs 20M rows (spill fits in page cache), 3 runs each:
+  none: wall 10.3 9.4 10.5 s, CPU 35.2 31.7 35.2 s, spill 4.31 GB, peak RSS 1.8 GB
+  lz4 : wall 10.9 11.8 11.1 s, CPU 40.1 41.8 41.3 s, spill 2.10 GB, peak RSS 2.1 GB
+
+100M vs 100M rows (page cache dropped, spill larger than RAM):
+  none: wall 54.8 s, CPU 191 s (sys 26.6), read+spill 25.4, cancel+write 29.1, spill 21.6 GB, peak RSS 2.16 GB
+  lz4 : wall 63.4 s, CPU 237 s (sys 21.0), read+spill 31.4, cancel+write 31.8, spill 10.6 GB, peak RSS 2.54 GB
+  lz4 result checked with verify.py: exact match.
+
+On this 4-core machine LZ4 costs ~16% wall time and ~24% CPU for half the spill disk. It pays off
+when local disk is short, or on many-core machines where spill I/O, not CPU, limits the run.
