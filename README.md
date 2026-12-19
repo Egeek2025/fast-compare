@@ -24,6 +24,7 @@ src/             对应实现
 tests/           单元测试（26 个用例）和 fastcmp 端到端测试 e2e.py
 bench/           生成数据的基准测试
 results/         本机跑出的基准结果原文
+spark/           Spark 集成：按行哈希 shuffle 后在每个分区里用 JNI 调 nkdiff，见 spark/README.md
 ```
 
 构建与运行：

@@ -1,0 +1,24 @@
+nkdiff-spark (fast-compare spark-nkdiff-integration) vs fastcmp, 2026-12-19
+Machine: 4 cores, 15 GB RAM, one local disk. Page cache dropped before each run.
+Data: gen.py (same generator as results/fastcmp_100m.txt; not in this repo), 100000000 rows per side, parquet only (left 3.0 GB, right 3.7 GB),
+59,991,272 rows updated (60.0%). Compared columns: order_id,user_id,qty,price,paid,city,note,ts.
+Peak RSS = summed RSS of the process tree sampled every 0.5 s; disk = max extra bytes used on /.
+
+fastcmp (main b8fd27b, Arrow from the pyarrow 26.0.1 wheel)
+  fastcmp diff --left left --right right -o out --ignore dt,etl_time
+  wall 62.2 s (read_hash_spill 24.0 s, cancel_write 37.9 s), 128 partitions
+  peak RSS 1.86 GB, spill 21.6 GB, output 2.7 GB
+  verify.py: EXACT MATCH
+
+nkdiff-spark, Spark 4.3.0 local[4], spark.driver.memory 8g, NkDiff.diff(l, r, P, null, 16),
+output written with .option("compression", "zstd").parquet(...)
+  P = 64 : job 123.9 s, wall incl. JVM/session start 134.5 s
+           stage run time / 4 cores: map (read + shuffle write) 48.8 s, reduce (nkdiff + write) 71.2 s
+           peak RSS 6.43 GB, shuffle write 9.7 GB, Spark spill 0
+           verify.py: EXACT MATCH
+  P = 256: job 134.7 s, wall 143.9 s (first run: wall 141.9 s)
+           map 55.8 s, reduce 75.1 s, peak RSS 6.20-6.69 GB, shuffle write 9.8 GB
+           verify.py: EXACT MATCH (256 output files, 2.6 GB)
+
+Result (every run): left 59,991,272 extra rows (59,633,211 distinct),
+right 59,991,272 extra rows (59,940,249 distinct).
