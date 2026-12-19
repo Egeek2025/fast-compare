@@ -21,6 +21,24 @@ final class NkNative {
 
   static native void destroy(long h);
 
+  // keyed diff (NkDelta)
+  static native long keyedCreate(int[] types, int[] roles, String[] names, String spillDir, int partitions,
+                                 int onDuplicate, int groupColumn);
+
+  static native void keyedAdd(long h, int side, int rows, Object[] validity, Object[] values, Object[] offsets,
+                              Object[] data);
+
+  static native byte[] keyedFinish(long h, int chunkBytes, boolean rows, boolean tombstones);
+
+  static native byte[] keyedNextChunk(long h);
+
+  static native void keyedDestroy(long h);
+
+  static native byte[] mergeStats(byte[][] parts);
+
+  static native byte[][] report(byte[] stats, int[] types, int[] roles, String[] names, String[] labels, long[] bytes,
+                                int[] ints, double maxRead, String[] excluded);
+
   private static volatile boolean loaded = false;
 
   /**
