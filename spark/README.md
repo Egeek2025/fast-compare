@@ -1,0 +1,58 @@
+# nkdiff-spark：在 Spark 上分布式跑无主键比对
+
+Spark 先按所有比对列的哈希把两边的行 shuffle 到同一个分区，再在每个分区里用 nkdiff（C++，经 JNI）做 +1/−1 抵消。
+结果和 fastcmp 一样：每个不同的差异行一行，`_side`（`left` 或 `right`，哪一边多）、`_count`（多几份），后面是比对的列。
+
+规则和 fastcmp 相同：NULL 等于 NULL，-0.0 等于 0.0（输出为 0.0），所有 NaN 相等，重复行按次数比。
+
+## 用法
+
+```python
+from pyspark.sql import DataFrame
+left = spark.table("cat.db.t").where("dt = '2026-12-18'").drop("dt", "etl_time")
+right = spark.table("cat.db.t").where("dt = '2026-12-19'").drop("dt", "etl_time")
+diff = DataFrame(spark._jvm.io.fastcompare.spark.NkDiff.diff(left._jdf, right._jdf, 200, None, 16), spark)
+diff.write.parquet("hdfs:///audit/diff_20261219")
+```
+
+Scala/Java 直接调用 `io.fastcompare.spark.NkDiff.diff(left, right, numPartitions)`，或 `diff(left, right, numPartitions, spillDir, nativePartitions)`：
+
+- `numPartitions`：shuffle 分区数，每个分区一个任务。每个分区的数据要放得进该任务的内存（不落盘时），一般按每分区 100～300 MB 估算。
+- `spillDir`：`null` 表示任务内的数据放内存；给一个各执行器本地都有的目录则落盘，任务结束自动删除。
+- `nativePartitions`：任务内再分的子分区数（2 的幂），同一时间只有一个子分区建哈希表，默认 16。
+
+nkdiff 的内存在 JVM 堆外，Spark 不计入，所以要相应调大 `spark.executor.memoryOverhead`（不落盘时约为每个分区数据量 × 每执行器并发任务数）。
+
+两边列数、列名（不区分大小写）和类型必须一致。支持 BIGINT、INT、SMALLINT、TINYINT、DOUBLE、FLOAT、BOOLEAN、STRING、BINARY、DATE、TIMESTAMP、TIMESTAMP_NTZ、DECIMAL(≤18)；嵌套类型和更宽的 DECIMAL 会直接报错。
+
+## 构建与部署
+
+```
+SPARK_JARS=$SPARK_HOME/jars ./build.sh        # 输出 build/nkdiff-spark.jar 和 build/libnkdiff_spark.so
+spark-submit --jars build/nkdiff-spark.jar ...
+```
+
+- 需要 g++（C++17）和 JDK 17 以上的 javac（产出 Java 17 字节码）。
+- .so 会打进 jar 的 `native/linux-x86_64/` 或 `native/linux-aarch64/`，执行器按自己的架构加载，所以只发 jar 即可。x86 和 ARM 各编一次，把两个 `native/` 目录合进同一个 jar，混合集群也能用一个 jar。
+- .so 静态链接了 libstdc++，只依赖 glibc：在集群里最老的系统上编译即可。
+- 也可以用 `--files libnkdiff_spark.so` 或系统属性 `-Dnkdiff.lib=/abs/path` 指定。
+- 按 Spark 大版本分别编译：3.5.5 和 4.3.0 各编了一次，各自测试通过；没有测过一个 jar 跨版本使用。
+
+## 测试
+
+```
+python tests/test_spark.py build/nkdiff-spark.jar
+```
+
+12 个用例，每个都和 Spark SQL 的 `GROUP BY 所有列 + SUM(±1)` 结果逐行比对：NULL 位置、空串、-0.0、NaN、重复行、空表、顺序不同；6 组随机数据覆盖全部支持的类型、1～32 个分区、内存和落盘两种方式；类型不一致和嵌套类型报错。Spark 4.3（Java 21）和 Spark 3.5.5（Java 17）上都全部通过。
+
+## 速度（本机 4 核，2000 万行对 2000 万行，60% 的行有改动，同一 JVM 热身后）
+
+| 做法 | 只计算 | 计算并写 Parquet |
+|---|---|---|
+| nkdiff-spark（Spark 4.3，64 分区） | 7～8 秒 | 14～16 秒 |
+| Spark SQL GROUP BY（Spark 4.3） | 22～25 秒 | 28～32 秒 |
+| Spark SQL GROUP BY + Gluten 1.8（Spark 3.5） | 10～12 秒 | 15 秒 |
+| fastcmp 单机 | | 10.9 秒 |
+
+nkdiff-spark 的结果和 GROUP BY 逐行一致（两边各多出 11,994,499 行）。
