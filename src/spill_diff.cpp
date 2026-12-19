@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -29,16 +30,16 @@ int hw_threads(int t) {
   return h ? static_cast<int>(h) : 1;
 }
 
-// Runs fn(item) over [0, n) on `threads` threads; rethrows the first error.
+// Runs fn(worker, item) over [0, n) on `threads` threads; rethrows the first error.
 template <typename Fn>
 void parallel_for(size_t n, int threads, Fn fn) {
   std::atomic<size_t> next{0};
   std::atomic<bool> failed{false};
   std::exception_ptr err;
   std::mutex err_mu;
-  auto worker = [&]() {
+  auto worker = [&](int w) {
     try {
-      for (size_t i; !failed && (i = next.fetch_add(1)) < n;) fn(i);
+      for (size_t i; !failed && (i = next.fetch_add(1)) < n;) fn(w, i);
     } catch (...) {
       std::lock_guard<std::mutex> g(err_mu);
       if (!err) err = std::current_exception();
@@ -47,14 +48,35 @@ void parallel_for(size_t n, int threads, Fn fn) {
   };
   const int t = static_cast<int>(std::min<size_t>(static_cast<size_t>(threads), std::max<size_t>(n, 1)));
   if (t <= 1) {
-    worker();
+    worker(0);
   } else {
     std::vector<std::thread> ts;
-    for (int i = 0; i < t; ++i) ts.emplace_back(worker);
+    for (int i = 0; i < t; ++i) ts.emplace_back(worker, i);
     for (auto& th : ts) th.join();
   }
   if (err) std::rethrow_exception(err);
 }
+
+// Per-thread working memory for finish(), reused from one partition to the next so
+// large buffers are neither zero-filled nor faulted in again for every partition.
+struct Scratch {
+  struct E { uint64_t h; const char* p; uint32_t len; int64_t net; };
+  struct D { const char* p; uint32_t len; int64_t net; };
+  std::unique_ptr<char[]> a, b;  // partition as read; partition regrouped by sub-partition
+  size_t a_cap = 0, b_cap = 0;
+  std::string mem;               // in-memory mode: the partition's own buffer
+  std::vector<E> table;
+  std::vector<D> diffs;
+  std::vector<uint64_t> sub_bytes, sub_rows, cursor;
+
+  static char* ensure(std::unique_ptr<char[]>& buf, size_t& cap, size_t n) {
+    if (cap < n) {
+      cap = n + n / 4;
+      buf.reset(new char[cap]);  // not value-initialized: no zero fill
+    }
+    return buf.get();
+  }
+};
 
 }  // namespace
 
@@ -115,23 +137,26 @@ struct SpillDiff::Store {
         if (rc != 0) throw std::runtime_error("closing " + p.path + " failed (disk full?)");
       }
   }
-  std::string take(int i) {
+  // Returns the partition's bytes (n of them) in `sc`'s buffers and drops the file.
+  const char* load(int i, Scratch& sc, size_t& n) {
     Part& p = parts[static_cast<size_t>(i)];
-    std::string all;
-    if (p.bytes == 0) return all;
+    n = p.bytes;
+    if (n == 0) return nullptr;
     if (in_memory) {
-      all.swap(p.mem);
-      return all;
+      sc.mem.clear();
+      sc.mem.swap(p.mem);
+      p.bytes = 0;
+      return sc.mem.data();
     }
+    char* buf = Scratch::ensure(sc.a, sc.a_cap, n);
     FILE* f = std::fopen(p.path.c_str(), "rb");
     if (!f) throw std::runtime_error("cannot open " + p.path);
-    all.resize(p.bytes);
-    size_t got = std::fread(all.data(), 1, all.size(), f);
+    size_t got = std::fread(buf, 1, n, f);
     std::fclose(f);
-    if (got != all.size()) throw std::runtime_error("short read of " + p.path);
+    if (got != n) throw std::runtime_error("short read of " + p.path);
     std::remove(p.path.c_str());
     p.bytes = 0;
-    return all;
+    return buf;
   }
 };
 
@@ -266,58 +291,104 @@ SpillDiffStats SpillDiff::run_finish(
   const double t0 = now();
   std::mutex stat_mu;
 
-  parallel_for(st.parts.size(), hw_threads(opts_.threads), [&](size_t pi) {
+  const int threads = hw_threads(opts_.threads);
+  std::vector<Scratch> scratch(static_cast<size_t>(std::max(threads, 1)));
+  parallel_for(st.parts.size(), threads, [&](int w, size_t pi) {
     const int p = static_cast<int>(pi);
-    std::string all = st.take(p);
-    if (all.empty()) return;
-    size_t nrec = 0;
-    for (size_t pos = 0; pos < all.size(); ++nrec) {
-      uint32_t len;
-      std::memcpy(&len, &all[pos + 9], 4);
-      pos += kHeader + len;
-    }
-    // Open addressing on a remix of the hash: the partition already fixed its top bits.
-    struct E { uint64_t h; const char* p; uint32_t len; int64_t net; };
-    size_t cap = 16;
-    while (cap < nrec * 2) cap <<= 1;
-    std::vector<E> table(cap, E{0, nullptr, 0, 0});
-    const size_t mask = cap - 1;
-    uint64_t collisions = 0;
-    for (size_t pos = 0; pos < all.size();) {
+    Scratch& sc = scratch[static_cast<size_t>(w)];
+    size_t nbytes = 0;
+    const char* all = st.load(p, sc, nbytes);
+    if (nbytes == 0) return;
+
+    // 1. Regroup the partition by the next hash bits into sub-partitions that fit in
+    //    cache (a radix pass: count, then scatter whole records).
+    int sbits = 0;
+    const size_t sub_target = std::max<size_t>(opts_.sub_partition_bytes, 1);
+    while (sbits < 16 && sbits + pbits_ < 64 && (nbytes >> sbits) > sub_target) ++sbits;
+    const size_t nsub = size_t{1} << sbits;
+    const int shift = 64 - pbits_ - sbits;
+    const uint64_t smask = nsub - 1;
+    auto sub_of = [&](uint64_t h) { return sbits ? static_cast<size_t>((h >> shift) & smask) : size_t{0}; };
+    sc.sub_bytes.assign(nsub + 1, 0);
+    sc.sub_rows.assign(nsub, 0);
+    for (size_t pos = 0; pos < nbytes;) {
       uint64_t h;
-      std::memcpy(&h, &all[pos], 8);
-      const int8_t sign = static_cast<int8_t>(all[pos + 8]);
       uint32_t len;
-      std::memcpy(&len, &all[pos + 9], 4);
-      const char* rp = all.data() + pos + kHeader;
+      std::memcpy(&h, all + pos, 8);
+      std::memcpy(&len, all + pos + 9, 4);
+      const size_t s = sub_of(h);
+      sc.sub_bytes[s + 1] += kHeader + len;
+      ++sc.sub_rows[s];
       pos += kHeader + len;
-      size_t s = static_cast<size_t>(mix64(h)) & mask;
-      while (true) {
-        E& e = table[s];
-        if (!e.p) { e = E{h, rp, len, sign}; break; }
-        if (e.h == h) {
-          if (e.len == len && std::memcmp(e.p, rp, len) == 0) { e.net += sign; break; }
-          ++collisions;
-        }
-        s = (s + 1) & mask;
-      }
     }
-    size_t ndiff = 0;
+    for (size_t s = 0; s < nsub; ++s) sc.sub_bytes[s + 1] += sc.sub_bytes[s];
+    const char* grouped = all;
+    if (nsub > 1) {
+      char* b = Scratch::ensure(sc.b, sc.b_cap, nbytes);
+      sc.cursor.assign(sc.sub_bytes.begin(), sc.sub_bytes.end() - 1);
+      for (size_t pos = 0; pos < nbytes;) {
+        uint64_t h;
+        uint32_t len;
+        std::memcpy(&h, all + pos, 8);
+        std::memcpy(&len, all + pos + 9, 4);
+        const size_t rec = kHeader + len;
+        std::memcpy(b + sc.cursor[sub_of(h)], all + pos, rec);
+        sc.cursor[sub_of(h)] += rec;
+        pos += rec;
+      }
+      grouped = b;
+    }
+
+    // 2. Cancel each sub-partition with a small open-addressing table on a remix of
+    //    the hash; equal hashes count as the same row only if the row bytes are equal.
+    uint64_t collisions = 0;
     uint64_t drows[2] = {0, 0}, ddist[2] = {0, 0};
-    for (const E& e : table)
-      if (e.p && e.net != 0) {
-        ++ndiff;
+    sc.diffs.clear();
+    for (size_t s = 0; s < nsub; ++s) {
+      const size_t nrec = sc.sub_rows[s];
+      if (nrec == 0) continue;
+      size_t cap = 16;
+      while (cap < nrec * 2) cap <<= 1;
+      sc.table.assign(cap, Scratch::E{0, nullptr, 0, 0});
+      Scratch::E* table = sc.table.data();
+      const size_t mask = cap - 1;
+      for (size_t pos = sc.sub_bytes[s], end = sc.sub_bytes[s + 1]; pos < end;) {
+        uint64_t h;
+        uint32_t len;
+        std::memcpy(&h, grouped + pos, 8);
+        const int8_t sign = static_cast<int8_t>(grouped[pos + 8]);
+        std::memcpy(&len, grouped + pos + 9, 4);
+        const char* rp = grouped + pos + kHeader;
+        pos += kHeader + len;
+        size_t i = static_cast<size_t>(mix64(h)) & mask;
+        while (true) {
+          Scratch::E& e = table[i];
+          if (!e.p) { e = Scratch::E{h, rp, len, sign}; break; }
+          if (e.h == h) {
+            if (e.len == len && std::memcmp(e.p, rp, len) == 0) { e.net += sign; break; }
+            ++collisions;
+          }
+          i = (i + 1) & mask;
+        }
+      }
+      for (size_t i = 0; i < cap; ++i) {
+        const Scratch::E& e = table[i];
+        if (!e.p || e.net == 0) continue;
+        sc.diffs.push_back(Scratch::D{e.p, e.len, e.net});
         const int side = e.net > 0 ? 0 : 1;
         drows[side] += static_cast<uint64_t>(e.net > 0 ? e.net : -e.net);
         ++ddist[side];
       }
-    if (ndiff > 0) {
+    }
+
+    // 3. Emit the differing rows, sub-partition by sub-partition, so the sink reads
+    //    row bytes from one cache-sized region at a time.
+    if (!sc.diffs.empty()) {
       emit(p, [&](DiffSink& sink) {
-        sink.reserve(ndiff);
-        for (const E& e : table) {
-          if (!e.p || e.net == 0) continue;
-          const Side side = e.net > 0 ? Side::LeftExtra : Side::RightExtra;
-          sink.on_row(side, static_cast<uint64_t>(e.net > 0 ? e.net : -e.net), e.p, e.len);
+        sink.reserve(sc.diffs.size());
+        for (const Scratch::D& d : sc.diffs) {
+          const Side side = d.net > 0 ? Side::LeftExtra : Side::RightExtra;
+          sink.on_row(side, static_cast<uint64_t>(d.net > 0 ? d.net : -d.net), d.p, d.len);
         }
       });
     }

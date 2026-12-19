@@ -532,6 +532,8 @@ TEST(spill_diff_randomized_against_reference) {
     o.partitions = 1 << (rng() % 9);
     o.threads = 1 + static_cast<int>(rng() % 4);
     o.flush_bytes = (rng() % 2) ? 1 : (64 << 10);
+    const size_t subs[] = {1, 64, 4096, 512 << 10};  // 1 byte: as many sub-partitions as allowed
+    o.sub_partition_bytes = subs[rng() % 4];
     std::string dir;
     if (iter % 2) o.spill_dir = dir = make_temp_dir();
     SpillDiff d(s, o);
@@ -553,6 +555,38 @@ TEST(spill_diff_randomized_against_reference) {
   }
 }
 
+TEST(spill_diff_large_partitions_with_sub_partitioning) {
+  // ~300k rows per side in 2 partitions: each partition is several MB, so the default
+  // sub-partition size (512 KB) regroups it into many sub-partitions.
+  std::mt19937 rng(4242);
+  Schema s = mixed_schema();
+  std::vector<Row> left, right;
+  for (int i = 0; i < 300000; ++i) {
+    Row r = R5(rng() % 100000, (rng() % 7) ? "a fairly ordinary string value" : nullptr, (rng() % 50) * 0.5,
+               rng() % 4, rng() % 2);
+    left.push_back(r);
+    unsigned op = rng() % 10;
+    if (op < 6) { r[3] = Value::int64(static_cast<int64_t>(10 + rng() % 3)); }
+    right.push_back(r);
+    if (op == 9) right.push_back(r);
+  }
+  for (int mode = 0; mode < 2; ++mode) {
+    SpillDiffOptions o;
+    o.partitions = 2;
+    o.threads = 2;
+    std::string dir;
+    if (mode) o.spill_dir = dir = make_temp_dir();
+    SpillDiff d(s, o);
+    feed_spill(d, s, left, right, 3, 4096);
+    MemorySink sink;
+    d.finish(sink);
+    bool dup = false;
+    CHECK(sink_to_net(s, sink, &dup) == reference_diff(s, left, right));
+    CHECK(!dup);
+    if (!dir.empty()) std::filesystem::remove_all(dir);
+  }
+}
+
 TEST(spill_diff_forced_collisions_still_exact) {
   Schema s = mixed_schema();
   std::mt19937 rng(11);
@@ -565,6 +599,7 @@ TEST(spill_diff_forced_collisions_still_exact) {
   }
   SpillDiffOptions o;
   o.partitions = 4;
+  o.sub_partition_bytes = 256;                     // sub-partitions see only 2 of the 4 top bits
   o.hash.debug_hash_mask = 0xF000000000000003ULL;  // 16 distinct hash values in total
   SpillDiff d(s, o);
   feed_spill(d, s, left, right, 3, 50);

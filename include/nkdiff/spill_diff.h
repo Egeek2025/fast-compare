@@ -41,13 +41,17 @@ struct SpillDiffOptions {
   // Directory for partition files; it must exist. Empty: keep partitions in memory.
   std::string spill_dir;
   // Number of partitions, a power of two. finish() holds one partition per thread
-  // in memory at a time (its bytes plus a hash table of ~32 bytes per row).
+  // in memory at a time (twice its bytes, see sub_partition_bytes).
   int partitions = 64;
   // Threads used by finish(). 0: all hardware threads.
   int threads = 0;
   HashOptions hash;
   // A feeder writes a partition's buffered rows once they reach this many bytes.
   size_t flush_bytes = 64 << 10;
+  // finish() regroups each partition into sub-partitions of about this many bytes
+  // before cancelling, so a sub-partition's rows and hash table stay in cache. Each
+  // thread then holds two copies of its current partition (as read and regrouped).
+  size_t sub_partition_bytes = 512 << 10;
 };
 
 struct SpillDiffStats {

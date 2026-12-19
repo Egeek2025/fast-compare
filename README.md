@@ -21,7 +21,7 @@ include/nkdiff/
   diff.h         两遍流程 diff_tables()：先比桶指纹、只重读不一致的桶（差异少时用），以及只算指纹的 fingerprint_table()
   spill_diff.h   单遍流程 SpillDiff：只读一遍，按哈希分区落盘（或放内存），再逐分区精确抵消（差异多或数据只能读一遍时用）
 src/             对应实现
-tests/           单元测试（25 个用例）和 fastcmp 端到端测试 e2e.py
+tests/           单元测试（26 个用例）和 fastcmp 端到端测试 e2e.py
 bench/           生成数据的基准测试
 results/         本机跑出的基准结果原文
 ```
@@ -72,7 +72,7 @@ XOR 会把成对的相同哈希抵消掉。例如左表 `{A, A}`、右表 `{B, B
 
 ## 测试
 
-`./build/nkdiff_tests`：25 个用例、688 项检查全部通过；ASan + UBSan 构建下也全部通过。覆盖：
+`./build/nkdiff_tests`：26 个用例、692 项检查全部通过；ASan + UBSan 构建下也全部通过。覆盖：
 
 * NULL / 空串 / 0 / 字符串 `'NULL'` 互不相同；列顺序、字符串边界、字符串长度
 * 浮点 `-0.0` 与 NaN 的规范化；分批方式不影响哈希；行编码可还原
@@ -125,6 +125,8 @@ f.close();
 // 全部喂完后：一个输出对象（调用串行），或者每个分区一个（并行）
 nkdiff::SpillDiffStats st = d.finish([&](int partition) { return make_my_sink(partition); });
 ```
+
+抵消时每个分区读回后，先按哈希的下几位重新分成约 512 KB 的小块（可用 `sub_partition_bytes` 调），逐块建哈希表抵消，这样表和行数据都在 CPU 缓存里；差异行也按块顺序交给输出。每个线程的大缓冲区不清零、跨分区复用。1 亿行时抵消加写出快约 28%，代价是每个线程多一份分区大小的内存（实测峰值从 1.9 GB 到 2.1 GB）。
 
 输出对象实现 `DiffSink`：`begin()`、`reserve(行数)`、每个差异行一次 `on_row(侧, 份数, 编码后的行)`、`finish()`。编码后的行可以用 `decode_row()` 还原，也可以像 fastcmp 那样直接解码进自己的列缓冲。
 
@@ -199,7 +201,7 @@ python tests/e2e.py --bin build/fastcmp
 
 | 输入 | 读取+哈希+落盘 | 抵消+写出 | 合计 | 峰值内存 |
 |---|---|---|---|---|
-| Parquet 对 Parquet | 3.7 秒 | 7.2 秒 | 10.9 秒 | 1.7 GB |
+| Parquet 对 Parquet | 4.3 秒 | 5.7 秒 | 9.8 秒 | 1.9 GB |
 | ORC 对 ORC | 3.2 秒 | 8.2 秒 | 11.4 秒 | 1.1 GB |
 | CSV 对 CSV（按文本） | 6.8 秒 | 9.5 秒 | 16.4 秒 | |
 | Parquet 对 CSV | 5.2 秒 | 8.5 秒 | 13.7 秒 | |

@@ -1,0 +1,15 @@
+Cancel-phase cache optimization (sub-partitioning, ordered emit, reused uninitialized buffers).
+Same machine and session, before = main b8fd27b, after = this change. 4 cores, 60% of rows changed,
+Parquet in, zstd Parquet out, --ignore dt,etl_time. Seconds from summary.json.
+
+20M vs 20M rows (warm cache), 4 alternating runs:
+  before: cancel+write 8.31 8.45 7.91 8.00   total 13.83 12.54 12.18 12.19
+  after : cancel+write 5.71 6.26 5.48 5.41   total 10.19 10.70  9.82  9.61
+
+100M vs 100M rows (page cache dropped before each run), 2 runs each:
+  before: cancel+write 38.4 41.0   read+spill 24.7 25.5   total 63.3 66.6   peak RSS 1.86 GB / 1.83 GB
+  after : cancel+write 29.7 27.4   read+spill 24.7 24.2   total 54.5 51.7   peak RSS 2.11 GB / 2.16 GB
+  after, result check (verify.py): every one of the 119,573,460 differing rows matched exactly.
+
+Peak memory rises about 0.3 GB: each thread holds its current partition twice (as read and regrouped).
+Read+spill took 24-25 s in this session versus 20 s earlier the same day with the same binary: machine variance.
