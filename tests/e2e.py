@@ -1,0 +1,524 @@
+"""End-to-end tests for the fastcmp command-line tool.
+
+Each case writes two small datasets, runs fastcmp, and checks the differing rows
+row by row against DuckDB's EXCEPT ALL on the same inputs (cast to the types fastcmp
+should unify to). Also checks exit codes, summary.json and the atomic output.
+
+  python tests/e2e.py --bin build-app/fastcmp [--keep DIR] [-k name]
+"""
+import argparse
+import datetime as dt
+import decimal
+import json
+import math
+import os
+import random
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+
+import duckdb
+import pyarrow as pa
+import pyarrow.csv as pacsv
+import pyarrow.orc as paorc
+import pyarrow.parquet as pq
+
+BIN = None
+ROOT = None
+FAILS = []
+CASES = []
+
+
+def case(fn):
+    CASES.append(fn)
+    return fn
+
+
+# ---------------------------------------------------------------- helpers
+
+def norm(v):
+    """Value -> hashable, with float NaN/-0.0 and equal decimals/instants made equal."""
+    if v is None:
+        return None
+    if isinstance(v, float):
+        if math.isnan(v):
+            return "NaN"
+        return 0.0 if v == 0 else v
+    if isinstance(v, decimal.Decimal):
+        return ("dec", v.normalize() if v != 0 else decimal.Decimal(0))
+    if isinstance(v, dt.datetime) and v.tzinfo is not None:
+        return ("ts", v.astimezone(dt.timezone.utc).replace(tzinfo=None))
+    if isinstance(v, (bytes, bytearray)):
+        return ("bin", bytes(v))
+    return v
+
+
+def counter_of_rows(rows):
+    return Counter(tuple(norm(x) for x in r) for r in rows)
+
+
+def run(args, expect_exit=None):
+    p = subprocess.run([BIN] + args, capture_output=True, text=True)
+    if expect_exit is not None and p.returncode != expect_exit:
+        raise AssertionError(f"exit {p.returncode}, expected {expect_exit}\nstdout: {p.stdout}\nstderr: {p.stderr}")
+    return p
+
+
+def read_output(out):
+    files = sorted(os.path.join(out, "diff", f) for f in os.listdir(os.path.join(out, "diff")))
+    left, right = Counter(), Counter()
+    schema = None
+    for f in files:
+        t = pq.read_table(f)
+        schema = t.schema
+        cols = t.column_names[2:]
+        for r in t.to_pylist():
+            key = tuple(norm(r[c]) for c in cols)
+            (left if r["_side"] == "left" else right)[key] += r["_count"]
+    return left, right, schema
+
+
+def oracle(left_sql, right_sql, tables):
+    con = duckdb.connect()
+    for name, t in tables.items():
+        con.register(name, t)
+    l = con.execute(f"({left_sql}) EXCEPT ALL ({right_sql})").fetchall()
+    r = con.execute(f"({right_sql}) EXCEPT ALL ({left_sql})").fetchall()
+    return counter_of_rows(l), counter_of_rows(r)
+
+
+def check(name, cond, msg=""):
+    if not cond:
+        raise AssertionError(f"{name}: {msg}")
+
+
+def compare_with_oracle(out, exp_l, exp_r):
+    got_l, got_r = read_output(out)[:2]
+    if got_l != exp_l or got_r != exp_r:
+        def show(a, b):
+            extra = list((a - b).items())[:5]
+            missing = list((b - a).items())[:5]
+            return f"unexpected {extra} missing {missing}"
+        raise AssertionError(f"left side: {show(got_l, exp_l)}; right side: {show(got_r, exp_r)}")
+    s = json.load(open(os.path.join(out, "summary.json")))
+    check("summary", s["diff_rows"]["left_extra"] == sum(exp_l.values()), f"left count {s['diff_rows']}")
+    check("summary", s["diff_rows"]["right_extra"] == sum(exp_r.values()), f"right count {s['diff_rows']}")
+    check("summary", s["identical"] == (not exp_l and not exp_r), "identical flag")
+    check("summary", os.path.exists(os.path.join(out, "_SUCCESS")), "_SUCCESS")
+    return s
+
+
+def CSV_CONVERT(schema):
+    """fastcmp's default CSV reading: unquoted empty or \\N is NULL, quoted "" is ""."""
+    return pacsv.ConvertOptions(column_types=schema, null_values=["", "\\N"], strings_can_be_null=True,
+                                quoted_strings_can_be_null=False)
+
+
+def write_parquet(t, d, parts=1, row_group=None):
+    os.makedirs(d, exist_ok=True)
+    n = t.num_rows
+    step = max(1, (n + parts - 1) // parts)
+    for i in range(parts):
+        pq.write_table(t.slice(i * step, step), os.path.join(d, f"f{i}.parquet"), row_group_size=row_group)
+
+
+def d(name):
+    p = os.path.join(ROOT, name)
+    shutil.rmtree(p, ignore_errors=True)
+    os.makedirs(p)
+    return p
+
+
+# ---------------------------------------------------------------- data
+
+def tricky_rows():
+    """Rows with NULLs, empty strings, NaN, -0.0, unicode, duplicates."""
+    utc = dt.timezone.utc
+    base = [
+        (1, decimal.Decimal("1.20"), 1.5, "a", dt.datetime(2024, 1, 1, 0, 0, 0, 123000, utc), dt.date(2024, 1, 1), True, b"x"),
+        (2, None, float("nan"), "", dt.datetime(2024, 1, 2, tzinfo=utc), None, False, b""),
+        (3, decimal.Decimal("-0.50"), -0.0, None, None, dt.date(1970, 1, 1), None, None),
+        (4, decimal.Decimal("99999999.99"), 1e300, "数据比对 ✓", dt.datetime(1969, 12, 31, 23, 59, 59, tzinfo=utc), dt.date(1900, 2, 28), True, b"\x00\xff"),
+        (5, decimal.Decimal("0.00"), 0.0, "tab\there, \"quoted\"", dt.datetime(2038, 1, 19, 3, 14, 8, tzinfo=utc), dt.date(2100, 12, 31), False, b"y"),
+        (None, None, None, None, None, None, None, None),
+    ]
+    rows = []
+    for r in base:
+        rows.append(r)
+    rows.append(base[0])  # duplicate
+    rows.append(base[0])  # triplicate
+    rows.append(base[5])  # duplicate all-NULL row
+    return rows
+
+
+@case
+def types_parquet_vs_parquet():
+    """int32 vs int64, decimal scales, timestamp units/zones, -0.0, NaN, NULL, '' and duplicates."""
+    rows = tricky_rows()
+    cols = list(zip(*rows))
+    left = pa.table({
+        "id": pa.array(cols[0], pa.int32()),
+        "amount": pa.array(cols[1], pa.decimal128(10, 2)),
+        "price": pa.array(cols[2], pa.float64()),
+        "name": pa.array(cols[3], pa.string()),
+        "ts": pa.array(cols[4], pa.timestamp("ms", tz="UTC")),
+        "d": pa.array(cols[5], pa.date32()),
+        "flag": pa.array(cols[6], pa.bool_()),
+        "bin": pa.array(cols[7], pa.binary()),
+    })
+    # Right: same values in wider/other types, one copy of row 1 fewer, a few edits.
+    b = rows[:6]
+    rrows = [
+        b[0], b[0],                                                     # left has 3 copies, right 2
+        (2, None, float("nan"), "", b[1][4], None, False, b""),         # equal (NaN == NaN)
+        (3, decimal.Decimal("-0.5000"), 0.0, None, None, dt.date(1970, 1, 1), None, None),  # equal (-0.0 == 0.0, scale)
+        b[3][:3] + ("数据比对 ✗",) + b[3][4:],                            # changed string
+        b[4], b[5], b[5],
+        (7, decimal.Decimal("1.0001"), 2.0, "new", None, None, None, None),  # right only, scale 4
+    ]
+    rcols = list(zip(*rrows))
+    tpe = dt.timezone(dt.timedelta(hours=8))
+    right = pa.table({
+        "id": pa.array(rcols[0], pa.int64()),
+        "amount": pa.array(rcols[1], pa.decimal128(12, 4)),
+        "price": pa.array(rcols[2], pa.float64()),
+        "name": pa.array(rcols[3], pa.large_string()),
+        "ts": pa.array([None if v is None else v.astimezone(tpe) for v in rcols[4]], pa.timestamp("us", tz="Asia/Taipei")),
+        "d": pa.array(rcols[5], pa.date32()),
+        "flag": pa.array(rcols[6], pa.bool_()),
+        "bin": pa.array(rcols[7], pa.binary()),
+    })
+    root = d("types")
+    write_parquet(left, f"{root}/l", parts=2, row_group=3)
+    write_parquet(right, f"{root}/r", parts=3, row_group=2)
+    run(["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", f"{root}/out", "-t", "3"], expect_exit=1)
+    sel = "SELECT CAST(id AS BIGINT), CAST(amount AS DECIMAL(38,4)), price, CAST(name AS VARCHAR), CAST(ts AS TIMESTAMPTZ), d, flag, bin FROM {}"
+    exp_l, exp_r = oracle(sel.format("l"), sel.format("r"), {"l": left, "r": right})
+    check("oracle", sum(exp_l.values()) == 2 and sum(exp_r.values()) == 2, f"oracle itself: {exp_l} {exp_r}")
+    compare_with_oracle(f"{root}/out", exp_l, exp_r)
+    _, _, schema = read_output(f"{root}/out")
+    check("schema", schema.field("id").type == pa.int64(), str(schema))
+    check("schema", schema.field("amount").type == pa.decimal128(38, 4), str(schema))
+    check("schema", schema.field("ts").type == pa.timestamp("us", tz="UTC"), str(schema))
+    check("schema", schema.field("bin").type == pa.binary(), str(schema))
+
+
+def random_table(n, seed, edit_frac=0.0, dup_frac=0.05):
+    rnd = random.Random(seed)
+    rows = []
+    for i in range(n):
+        r = (rnd.randrange(1, n // 3 + 2),                      # many repeats
+             rnd.choice([None, rnd.randrange(-1000, 1000)]),
+             rnd.choice([None, rnd.random() * 100, float("nan"), -0.0, 0.0]),
+             rnd.choice([None, "", "a", "b", "longer text " + str(rnd.randrange(100))]),
+             rnd.choice([None, True, False]),
+             dt.date(2020, 1, 1) + dt.timedelta(days=rnd.randrange(1000)))
+        rows.append(r)
+        if rnd.random() < dup_frac:
+            rows.append(r)
+    return rows
+
+
+def to_table(rows):
+    c = list(zip(*rows))
+    return pa.table({
+        "k": pa.array(c[0], pa.int64()), "v": pa.array(c[1], pa.int32()), "f": pa.array(c[2], pa.float64()),
+        "s": pa.array(c[3], pa.string()), "b": pa.array(c[4], pa.bool_()), "dt": pa.array(c[5], pa.date32()),
+    })
+
+
+def mutate(rows, seed, frac):
+    rnd = random.Random(seed)
+    out = []
+    for r in rows:
+        x = rnd.random()
+        if x < frac / 3:
+            continue                                           # deleted
+        if x < 2 * frac / 3:
+            r = (r[0], (r[1] or 0) + 1, r[2], r[3], r[4], r[5])   # changed
+        out.append(r)
+        if rnd.random() < frac / 3:
+            out.append(r)                                      # extra copy
+    rnd.shuffle(out)
+    return out
+
+
+@case
+def random_many_partitions():
+    """200k rows, heavy duplicates, 30% edits, forced partition counts and threads."""
+    lrows = random_table(200_000, 1)
+    rrows = mutate(lrows, 2, 0.3)
+    lt, rt = to_table(lrows), to_table(rrows)
+    root = d("random")
+    write_parquet(lt, f"{root}/l", parts=4, row_group=20_000)
+    write_parquet(rt, f"{root}/r", parts=3, row_group=33_333)
+    sel = "SELECT k, v, f, s, b, dt FROM {}"
+    exp_l, exp_r = oracle(sel.format("l"), sel.format("r"), {"l": lt, "r": rt})
+    for parts, threads in [(1, 1), (4, 2), (256, 4), (0, 4)]:
+        out = f"{root}/out{parts}_{threads}"
+        args = ["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", out, "-t", str(threads)]
+        if parts:
+            args += ["--partitions", str(parts)]
+        run(args, expect_exit=1)
+        compare_with_oracle(out, exp_l, exp_r)
+
+
+@case
+def parquet_vs_csv():
+    """CSV side parsed into the Parquet side's types; \\N is NULL, empty text stays empty."""
+    rows = [
+        (1, 1.5, "abc", dt.date(2024, 1, 2), True, dt.datetime(2024, 1, 2, 3, 4, 5), decimal.Decimal("1.10")),
+        (2, None, "", None, False, None, None),
+        (3, -0.0, None, dt.date(1999, 12, 31), None, dt.datetime(1999, 12, 31, 23, 59, 59, 500000), decimal.Decimal("-2.00")),
+        (4, 2.25, "a,b \"q\"", dt.date(2000, 2, 29), True, dt.datetime(2000, 2, 29), decimal.Decimal("3.00")),
+        (4, 2.25, "a,b \"q\"", dt.date(2000, 2, 29), True, dt.datetime(2000, 2, 29), decimal.Decimal("3.00")),
+    ]
+    c = list(zip(*rows))
+    left = pa.table({"id": pa.array(c[0], pa.int64()), "price": pa.array(c[1], pa.float64()),
+                     "name": pa.array(c[2], pa.string()), "d": pa.array(c[3], pa.date32()),
+                     "ok": pa.array(c[4], pa.bool_()), "ts": pa.array(c[5], pa.timestamp("us")),
+                     "amt": pa.array(c[6], pa.decimal128(9, 2))})
+    root = d("pq_csv")
+    write_parquet(left, f"{root}/l")
+    os.makedirs(f"{root}/r")
+    csv = ("id,price,name,d,ok,ts,amt\n"
+           "1,1.5,abc,2024-01-02,true,2024-01-02 03:04:05,1.1\n"        # equal (1.1 == 1.10)
+           "2,,\"\",,false,,\n"                                        # equal: "" stays "", empty number NULL
+           "3,0.0,\\N,1999-12-31,,1999-12-31 23:59:59.5,-2\n"         # equal: \N NULL, 0.0 == -0.0
+           "4,2.25,\"a,b \"\"q\"\"\",2000-02-29,true,2000-02-29 00:00:00,3.00\n"  # one of two copies
+           "5,9.0,zzz,2001-01-01,false,2001-01-01 00:00:00,0\n")       # right only
+    open(f"{root}/r/data.csv", "w").write(csv)
+    run(["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", f"{root}/out"], expect_exit=1)
+    right = pacsv.read_csv(f"{root}/r/data.csv", convert_options=CSV_CONVERT(left.schema))
+    sel = "SELECT id, price, name, d, ok, ts, CAST(amt AS DECIMAL(38,2)) FROM {}"
+    exp_l, exp_r = oracle(sel.format("l"), sel.format("r"), {"l": left, "r": right})
+    check("oracle", sum(exp_l.values()) == 1 and sum(exp_r.values()) == 1, f"oracle itself: {exp_l} {exp_r}")
+    compare_with_oracle(f"{root}/out", exp_l, exp_r)
+
+
+@case
+def csv_vs_csv_text():
+    """Both sides CSV/DSV: compared as text, so 1.0 and 1 differ; '|' delimiter; header names."""
+    root = d("csv_csv")
+    os.makedirs(f"{root}/l")
+    os.makedirs(f"{root}/r")
+    open(f"{root}/l/a.dsv", "w").write("a|b|c\n1|x|1.0\n2||\\N\n3|y|z\n3|y|z\n")
+    open(f"{root}/r/b.dsv", "w").write("a|b|c\n1|x|1\n2||\\N\n3|y|z\n")
+    run(["diff", "--left", f"{root}/l", "--right", f"{root}/r", "--left-format", "csv", "--right-format", "csv",
+         "--left-delimiter", "|", "--right-delimiter", "|", "-o", f"{root}/out"], expect_exit=1)
+    exp_l = Counter({("1", "x", "1.0"): 1, ("3", "y", "z"): 1})
+    exp_r = Counter({("1", "x", "1"): 1})
+    compare_with_oracle(f"{root}/out", exp_l, exp_r)
+    _, _, schema = read_output(f"{root}/out")
+    check("schema", all(f.type == pa.string() for f in list(schema)[2:]), str(schema))
+
+
+@case
+def orc_vs_parquet():
+    lrows = random_table(30_000, 5)
+    rrows = mutate(lrows, 6, 0.2)
+    lt, rt = to_table(lrows), to_table(rrows)
+    root = d("orc_pq")
+    os.makedirs(f"{root}/l")
+    paorc.write_table(lt, f"{root}/l/a.orc", stripe_size=64 * 1024)
+    write_parquet(rt, f"{root}/r", parts=2)
+    run(["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", f"{root}/out"], expect_exit=1)
+    sel = "SELECT k, v, f, s, b, dt FROM {}"
+    exp_l, exp_r = oracle(sel.format("l"), sel.format("r"), {"l": lt, "r": rt})
+    compare_with_oracle(f"{root}/out", exp_l, exp_r)
+
+
+@case
+def identical_exit_0():
+    """Same rows, different file split and row order -> exit 0, no data files."""
+    rows = random_table(20_000, 9)
+    t = to_table(rows)
+    rnd = random.Random(3)
+    shuffled = list(rows)
+    rnd.shuffle(shuffled)
+    root = d("identical")
+    write_parquet(t, f"{root}/l", parts=1)
+    write_parquet(to_table(shuffled), f"{root}/r", parts=5, row_group=1000)
+    p = run(["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", f"{root}/out"], expect_exit=0)
+    s = compare_with_oracle(f"{root}/out", Counter(), Counter())
+    check("identical", s["output"]["files"] == 0, str(s["output"]))
+    check("identical", "identical" in p.stdout.lower(), p.stdout)
+
+
+@case
+def column_options():
+    """--case-insensitive, --ignore, --rename, --compare and --by-position."""
+    lrows = random_table(5_000, 11)
+    rrows = mutate(lrows, 12, 0.2)
+    lt, rt = to_table(lrows), to_table(rrows)
+    root = d("options")
+    # Right side: upper-case names, an extra load-time column, and v renamed.
+    rt2 = rt.rename_columns(["K", "V_RENAMED", "F", "S", "B", "DT"]).append_column(
+        "etl_time", pa.array(range(rt.num_rows), pa.int64()))
+    write_parquet(lt, f"{root}/l")
+    write_parquet(rt2, f"{root}/r")
+    # Without options: one-sided columns are an error (exit 2), and no output is left.
+    p = run(["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", f"{root}/err"], expect_exit=2)
+    check("error", not os.path.exists(f"{root}/err"), "output left behind after an error")
+    check("error", not any(x.startswith("err.tmp") for x in os.listdir(root)), f"temp dir left: {os.listdir(root)}")
+    check("error", "etl_time" in p.stderr or "etl_time" in p.stdout, p.stderr)
+    # Matching options.
+    run(["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", f"{root}/o1", "--case-insensitive",
+         "--ignore", "etl_time", "--rename", "right.V_RENAMED=v"], expect_exit=1)
+    sel_l = "SELECT k, v, f, s, b, dt FROM l"
+    sel_r = 'SELECT "K", "V_RENAMED", "F", "S", "B", "DT" FROM r'
+    exp_l, exp_r = oracle(sel_l, sel_r, {"l": lt, "r": rt2})
+    compare_with_oracle(f"{root}/o1", exp_l, exp_r)
+    # --compare a subset: only k and s count.
+    run(["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", f"{root}/o2", "--case-insensitive",
+         "--compare", "k,s"], expect_exit=1)
+    exp_l, exp_r = oracle("SELECT k, s FROM l", 'SELECT "K", "S" FROM r', {"l": lt, "r": rt2})
+    compare_with_oracle(f"{root}/o2", exp_l, exp_r)
+    # --by-position (left has 6 columns; ignore the 7th on the right).
+    run(["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", f"{root}/o3", "--by-position",
+         "--ignore", "etl_time"], expect_exit=1)
+    exp_l, exp_r = oracle(sel_l, sel_r, {"l": lt, "r": rt2})
+    compare_with_oracle(f"{root}/o3", exp_l, exp_r)
+
+
+@case
+def string_options():
+    """--trim-strings and --empty-as-null."""
+    left = pa.table({"id": [1, 2, 3, 4], "s": [" a ", "", None, "b"]})
+    right = pa.table({"id": [1, 2, 3, 4], "s": ["a", None, "", "b "]})
+    root = d("strings")
+    write_parquet(left, f"{root}/l")
+    write_parquet(right, f"{root}/r")
+    run(["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", f"{root}/plain"], expect_exit=1)
+    exp = oracle("SELECT id, s FROM l", "SELECT id, s FROM r", {"l": left, "r": right})
+    compare_with_oracle(f"{root}/plain", *exp)
+    run(["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", f"{root}/both", "--trim-strings",
+         "--empty-as-null"], expect_exit=0)
+    run(["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", f"{root}/trim", "--trim-strings"], expect_exit=1)
+    exp = oracle("SELECT id, NULLIF(trim(s), '') FROM l WHERE id IN (1,4) UNION ALL SELECT id, s FROM l WHERE id IN (2,3)",
+                 "SELECT id, NULLIF(trim(s), '') FROM r WHERE id IN (1,4) UNION ALL SELECT id, s FROM r WHERE id IN (2,3)",
+                 {"l": left, "r": right})
+    compare_with_oracle(f"{root}/trim", *exp)
+
+
+@case
+def nested_columns_skipped():
+    left = pa.table({"id": [1, 2], "tags": [[1, 2], [3]], "m": [{"a": 1}, {"a": 2}]})
+    right = pa.table({"id": [1, 3], "tags": [[9], [3]], "m": [{"a": 5}, {"a": 2}]})
+    root = d("nested")
+    write_parquet(left, f"{root}/l")
+    write_parquet(right, f"{root}/r")
+    run(["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", f"{root}/out"], expect_exit=1)
+    s = compare_with_oracle(f"{root}/out", Counter({(2,): 1}), Counter({(3,): 1}))
+    check("skipped", len(s["columns_skipped"]) >= 2, str(s["columns_skipped"]))
+
+
+@case
+def output_overwrite():
+    t = pa.table({"id": [1, 2]})
+    root = d("overwrite")
+    write_parquet(t, f"{root}/l")
+    write_parquet(pa.table({"id": [1, 3]}), f"{root}/r")
+    args = ["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", f"{root}/out"]
+    run(args, expect_exit=1)
+    run(args, expect_exit=2)                       # exists, no --overwrite
+    open(f"{root}/out/marker", "w").write("old")
+    run(args + ["--overwrite"], expect_exit=1)
+    check("overwrite", not os.path.exists(f"{root}/out/marker"), "old output not replaced")
+    check("overwrite", sorted(os.listdir(root)) == ["l", "out", "r"], str(os.listdir(root)))
+
+
+@case
+def bad_inputs_exit_2():
+    root = d("bad")
+    os.makedirs(f"{root}/empty")
+    write_parquet(pa.table({"id": [1]}), f"{root}/l")
+    run(["diff", "--left", f"{root}/l", "--right", f"{root}/missing", "-o", f"{root}/o1"], expect_exit=2)
+    run(["diff", "--left", f"{root}/l", "--right", f"{root}/empty", "-o", f"{root}/o2"], expect_exit=2)
+    write_parquet(pa.table({"id": ["x"]}), f"{root}/r")      # string vs int64: no common type
+    p = run(["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", f"{root}/o3"])
+    check("type clash", p.returncode == 2, f"exit {p.returncode}: {p.stdout} {p.stderr}")
+
+
+@case
+def yaml_config():
+    lrows = random_table(3_000, 21)
+    rrows = mutate(lrows, 22, 0.1)
+    lt, rt = to_table(lrows), to_table(rrows)
+    root = d("yaml")
+    write_parquet(lt, f"{root}/l")
+    os.makedirs(f"{root}/r")
+    pacsv.write_csv(rt, f"{root}/r/data.csv")
+    open(f"{root}/job.yaml", "w").write(f"""
+left:
+  uri: {root}/l
+right:
+  uri: {root}/r
+  format: csv
+columns:
+  ignore: [f]
+engine:
+  threads: 2
+output:
+  path: {root}/out
+  compression: snappy
+""")
+    run(["diff", "--config", f"{root}/job.yaml"], expect_exit=1)
+    right = pacsv.read_csv(f"{root}/r/data.csv", convert_options=CSV_CONVERT(lt.schema))
+    exp = oracle("SELECT k, v, s, b, dt FROM l", "SELECT k, v, s, b, dt FROM r",
+                 {"l": lt, "r": right})
+    compare_with_oracle(f"{root}/out", *exp)
+
+
+@case
+def csv_null_conventions():
+    """Default: ,, is NULL and "" is empty. Hive-style (strings_can_be_null: false): only \\N is NULL."""
+    left = pa.table({"id": [1, 2, 3], "s": [None, "", None]})
+    root = d("csvnull")
+    write_parquet(left, f"{root}/l")
+    os.makedirs(f"{root}/r")
+    os.makedirs(f"{root}/h")
+    open(f"{root}/r/a.csv", "w").write('id,s\n1,\n2,""\n3,\\N\n')
+    run(["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", f"{root}/o1"], expect_exit=0)
+    open(f"{root}/h/a.txt", "w").write("1\x01\\N\n2\x01\n3\x01\\N\n")   # Hive text: \x01 delimiter, no header
+    open(f"{root}/job.yaml", "w").write(f"""
+left: {{uri: {root}/l}}
+right:
+  uri: {root}/h
+  format: csv
+  csv: {{delimiter: "\\x01", header: false, strings_can_be_null: false}}
+columns: {{match_by: position}}
+output: {{path: {root}/o2}}
+""")
+    run(["diff", "--config", f"{root}/job.yaml"], expect_exit=0)
+
+
+def main():
+    global BIN, ROOT
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--bin", required=True)
+    ap.add_argument("--keep")
+    ap.add_argument("-k")
+    a = ap.parse_args()
+    BIN = os.path.abspath(a.bin)
+    ROOT = a.keep or tempfile.mkdtemp(prefix="fastcmp-e2e-")
+    os.makedirs(ROOT, exist_ok=True)
+    for fn in CASES:
+        if a.k and a.k not in fn.__name__:
+            continue
+        try:
+            fn()
+            print(f"ok    {fn.__name__}")
+        except Exception as e:  # noqa: BLE001
+            FAILS.append(fn.__name__)
+            print(f"FAIL  {fn.__name__}: {e}")
+    if not a.keep:
+        shutil.rmtree(ROOT, ignore_errors=True)
+    print(f"{len(FAILS)} failed" if FAILS else "all passed")
+    sys.exit(1 if FAILS else 0)
+
+
+if __name__ == "__main__":
+    main()

@@ -6,6 +6,9 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <mutex>
+#include <set>
+#include <unistd.h>
 #include <random>
 #include <sstream>
 #include <string>
@@ -13,6 +16,12 @@
 
 #include "nkdiff/diff.h"
 #include "nkdiff/encode.h"
+#include "nkdiff/spill_diff.h"
+
+#include <atomic>
+#include <filesystem>
+#include <stdexcept>
+#include <thread>
 
 using namespace nkdiff;
 
@@ -413,6 +422,203 @@ TEST(passes_respect_budget) {
   CHECK(st.passes > 1);
   CHECK(sink.rows().size() == 4000);
   CHECK(sink_to_net(s, sink) == reference_diff(s, left, right));
+}
+
+// ---------------------------------------------------------------- single-pass SpillDiff
+
+// Feeds both tables through `threads` concurrent feeders, batches of `batch_rows`.
+static void feed_spill(SpillDiff& d, const Schema& s, const std::vector<Row>& left, const std::vector<Row>& right,
+                       int threads, size_t batch_rows) {
+  Table L(s, left, static_cast<size_t>(threads), batch_rows), R(s, right, static_cast<size_t>(threads), batch_rows);
+  std::vector<std::thread> ts;
+  for (int t = 0; t < threads; ++t) {
+    ts.emplace_back([&, t]() {
+      auto f = d.feeder();
+      for (const auto& b : L.parts[static_cast<size_t>(t)]) f.add(Side::LeftExtra, b.view());
+      for (const auto& b : R.parts[static_cast<size_t>(t)]) f.add(Side::RightExtra, b.view());
+      f.close();
+    });
+  }
+  for (auto& th : ts) th.join();
+}
+
+static std::string make_temp_dir() {
+  static std::atomic<int> n{0};
+  auto p = std::filesystem::temp_directory_path() /
+           ("nkdiff-test-" + std::to_string(::getpid()) + "-" + std::to_string(n++));
+  std::filesystem::create_directories(p);
+  return p.string();
+}
+
+TEST(spill_diff_randomized_against_reference) {
+  // Same data shapes as above; partitions 1..256, on disk and in memory, 1-4 feeders,
+  // tiny flush size (many appends per partition) and the default.
+  std::mt19937 rng(777);
+  Schema s = mixed_schema();
+  const char* names[] = {"a", "b", "", "long string value that spans more than sixteen bytes", nullptr};
+  auto rand_row = [&]() {
+    double v = (rng() % 5) * 0.25;
+    if (v == 0.0 && rng() % 2) v = -0.0;
+    return R5(rng() % 40, names[rng() % 5], v, rng() % 3, rng() % 2);
+  };
+  for (int iter = 0; iter < 40; ++iter) {
+    std::vector<Row> left, right;
+    size_t n = 50 + rng() % 800;
+    for (size_t i = 0; i < n; ++i) left.push_back(rand_row());
+    for (const auto& r : left) {
+      unsigned op = rng() % 100;
+      if (op < 3) continue;
+      if (op < 6) { Row u = r; u[3] = Value::int64(static_cast<int64_t>(rng() % 3)); right.push_back(u); continue; }
+      right.push_back(r);
+      if (op < 8) right.push_back(r);
+    }
+    for (int k = rng() % 5; k > 0; --k) right.push_back(rand_row());
+    std::shuffle(right.begin(), right.end(), rng);
+    if (iter % 7 == 0) right = left;
+
+    SpillDiffOptions o;
+    o.partitions = 1 << (rng() % 9);
+    o.threads = 1 + static_cast<int>(rng() % 4);
+    o.flush_bytes = (rng() % 2) ? 1 : (64 << 10);
+    std::string dir;
+    if (iter % 2) o.spill_dir = dir = make_temp_dir();
+    SpillDiff d(s, o);
+    feed_spill(d, s, left, right, 1 + static_cast<int>(rng() % 4), 1 + rng() % 64);
+    MemorySink sink;
+    SpillDiffStats st = d.finish(sink);
+    bool dup = false;
+    Net expect = reference_diff(s, left, right);
+    CHECK(sink_to_net(s, sink, &dup) == expect);
+    CHECK(!dup);
+    CHECK(st.rows_in[0] == left.size() && st.rows_in[1] == right.size());
+    uint64_t lrows = 0, rrows = 0;
+    for (const auto& [k, v] : expect) (v > 0 ? lrows : rrows) += static_cast<uint64_t>(v > 0 ? v : -v);
+    CHECK(st.diff_rows[0] == lrows && st.diff_rows[1] == rrows);
+    if (!dir.empty()) {
+      CHECK(std::filesystem::is_empty(dir));  // partition files are removed
+      std::filesystem::remove_all(dir);
+    }
+  }
+}
+
+TEST(spill_diff_forced_collisions_still_exact) {
+  Schema s = mixed_schema();
+  std::mt19937 rng(11);
+  std::vector<Row> left, right;
+  for (int i = 0; i < 3000; ++i) {
+    Row r = R5(rng() % 300, (rng() % 5) ? "v" : nullptr, (rng() % 4) * 0.5, rng() % 3, rng() % 2);
+    left.push_back(r);
+    if (rng() % 10) right.push_back(r);
+    if (rng() % 17 == 0) right.push_back(R5(rng() % 300, "w", 1.0, 1, true));
+  }
+  SpillDiffOptions o;
+  o.partitions = 4;
+  o.hash.debug_hash_mask = 0xF000000000000003ULL;  // 16 distinct hash values in total
+  SpillDiff d(s, o);
+  feed_spill(d, s, left, right, 3, 50);
+  MemorySink sink;
+  SpillDiffStats st = d.finish(sink);
+  bool dup = false;
+  CHECK(sink_to_net(s, sink, &dup) == reference_diff(s, left, right));
+  CHECK(!dup);
+  CHECK(st.hash_collisions > 0);
+}
+
+namespace {
+struct PartitionProbe : DiffSink {
+  int partition;
+  std::atomic<int>* begins;
+  std::atomic<int>* ends;
+  size_t reserved = 0, rows = 0;
+  std::vector<DiffRow>* out;
+  std::mutex* mu;
+  Schema schema;
+  PartitionProbe(int p, std::atomic<int>* b, std::atomic<int>* e, std::vector<DiffRow>* o, std::mutex* m)
+      : partition(p), begins(b), ends(e), out(o), mu(m) {}
+  void begin(const Schema& s) override { schema = s; ++*begins; }
+  void reserve(size_t n) override { reserved += n; }
+  void on_row(Side side, uint64_t count, const char* enc, size_t len) override {
+    ++rows;
+    std::lock_guard<std::mutex> g(*mu);
+    out->push_back(DiffRow{side, count, decode_row(schema, enc, len)});
+  }
+  void finish() override {
+    ++*ends;
+    if (reserved != rows) throw std::runtime_error("reserve hint does not match the rows");
+  }
+};
+}  // namespace
+
+TEST(spill_diff_sink_per_partition) {
+  Schema s = mixed_schema();
+  std::vector<Row> left, right;
+  for (int i = 0; i < 5000; ++i) left.push_back(R5(i, "x", 1.0, i % 7, true));
+  for (int i = 0; i < 5000; ++i) right.push_back(R5(i, i % 3 ? "x" : "y", 1.0, i % 7, true));
+  SpillDiffOptions o;
+  o.partitions = 32;
+  o.threads = 4;
+  SpillDiff d(s, o);
+  feed_spill(d, s, left, right, 2, 100);
+  std::atomic<int> begins{0}, ends{0};
+  std::vector<DiffRow> rows;
+  std::mutex mu;
+  std::set<int> seen;
+  std::mutex seen_mu;
+  SpillDiffStats st = d.finish([&](int p) {
+    std::lock_guard<std::mutex> g(seen_mu);
+    CHECK(seen.insert(p).second);  // one sink per partition
+    return std::make_unique<PartitionProbe>(p, &begins, &ends, &rows, &mu);
+  });
+  CHECK(begins == ends && begins == static_cast<int>(seen.size()) && begins > 1);
+  Net got;
+  for (const auto& r : rows)
+    got[encode_one(s, r.values)] += r.side == Side::LeftExtra ? static_cast<int64_t>(r.count) : -static_cast<int64_t>(r.count);
+  CHECK(got == reference_diff(s, left, right));
+  CHECK(st.diff_distinct[0] == 1667 && st.diff_distinct[1] == 1667);
+}
+
+TEST(spill_diff_identical_and_empty) {
+  Schema s = mixed_schema();
+  std::vector<Row> rows;
+  for (int i = 0; i < 1000; ++i) rows.push_back(R5(i % 10, "x", 0.5, 1, false));
+  std::vector<Row> shuffled = rows;
+  std::shuffle(shuffled.begin(), shuffled.end(), std::mt19937(5));
+  {
+    SpillDiff d(s, SpillDiffOptions{});
+    feed_spill(d, s, rows, shuffled, 2, 33);
+    int sinks = 0;
+    SpillDiffStats st = d.finish([&](int) { ++sinks; return std::make_unique<CountingSink>(); });
+    CHECK(sinks == 0);  // no partition has a difference
+    CHECK(st.diff_rows[0] == 0 && st.diff_rows[1] == 0);
+    CHECK(st.rows_in[0] == 1000 && st.rows_in[1] == 1000);
+  }
+  {
+    SpillDiff d(s, SpillDiffOptions{});
+    { auto f = d.feeder(); }  // a feeder that adds nothing
+    CountingSink c;
+    SpillDiffStats st = d.finish(c);
+    CHECK(st.rows_in[0] == 0 && c.left_distinct == 0 && c.right_distinct == 0);
+  }
+}
+
+TEST(spill_diff_misuse_is_reported) {
+  Schema s = mixed_schema();
+  bool threw = false;
+  try { SpillDiffOptions o; o.partitions = 12; SpillDiff d(s, o); } catch (const std::invalid_argument&) { threw = true; }
+  CHECK(threw);
+  SpillDiff d(s, SpillDiffOptions{});
+  auto f = d.feeder();
+  CountingSink c;
+  threw = false;
+  try { d.finish(c); } catch (const std::logic_error&) { threw = true; }
+  CHECK(threw);  // a feeder is still open
+  f.close();
+  d.finish(c);
+  threw = false;
+  try { d.finish(c); } catch (const std::logic_error&) { threw = true; }
+  CHECK(threw);  // finish twice
+  CHECK(suggest_partitions(0, 1ULL << 30, 4) == 16);
+  CHECK(suggest_partitions(64ULL << 30, 8ULL << 30, 4) == 128);
 }
 
 // ---------------------------------------------------------------- sinks

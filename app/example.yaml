@@ -1,0 +1,32 @@
+# fastcmp job file: fastcmp diff --config job.yaml
+left:
+  uri: /data/warehouse/orders/dt=2026-12-18
+  format: parquet            # parquet | orc | csv (default: from file names)
+right:
+  uri: /data/export/orders_20261218
+  format: csv
+  csv:
+    delimiter: "|"           # also "\t", "\x01" (Hive), "^A"
+    header: true
+    null_values: ["", "\\N"]
+    # strings_can_be_null: false   # Hive text: only \N is NULL, an empty field is ""
+columns:
+  match_by: name             # name | position
+  case_insensitive: true
+  rename:
+    right.ORDER_NO: order_id
+  ignore: [etl_time, dt]
+  # compare: [order_id, user_id, qty, price]   # only these columns
+compare:
+  mode: multiset
+  trim_strings: false
+  empty_as_null: false
+engine:
+  threads: 0                 # 0 = all cores
+  memory_limit: 8GB
+  # spill_dir: /fast/tmp
+output:
+  path: /data/diff/orders_20261218
+  format: parquet
+  compression: zstd
+  overwrite: false

@@ -5,7 +5,8 @@
 // A sink receives the canonical encoded row (see encode.h) so a server-side
 // writer can forward bytes without decoding, or decode with decode_row().
 //
-// on_row() is called from a single thread, in bucket order.
+// A sink's calls come from one thread at a time. diff_tables() calls it in bucket
+// order; SpillDiff (spill_diff.h) calls it partition by partition.
 #pragma once
 
 #include <cstdint>
@@ -31,6 +32,8 @@ class DiffSink {
  public:
   virtual ~DiffSink() = default;
   virtual void begin(const Schema& /*schema*/) {}
+  // Hint: about this many more on_row() calls follow (may be called more than once).
+  virtual void reserve(size_t /*rows*/) {}
   virtual void on_row(Side side, uint64_t count, const char* encoded, size_t len) = 0;
   virtual void finish() {}
 };

@@ -1,13 +1,14 @@
 cmake_minimum_required(VERSION 3.16)
-project(nkdiff CXX)
+project(fast_compare CXX)
 
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-option(NKDIFF_NATIVE "Compile for the build machine's CPU (enables AVX2/AVX-512 auto-vectorization)" ON)
+option(NKDIFF_NATIVE "Compile for the build machine's CPU (AVX2/AVX-512 auto-vectorization); off for portable release builds" OFF)
+option(FASTCMP_BUILD_APP "Build the fastcmp command-line tool (needs Arrow C++, yaml-cpp, CLI11, nlohmann-json)" ON)
 option(NKDIFF_SANITIZE "Build with address and undefined-behaviour sanitizers" OFF)
 
 add_library(nkdiff
@@ -17,7 +18,8 @@ add_library(nkdiff
   src/fingerprint.cpp
   src/cancel.cpp
   src/sink.cpp
-  src/diff.cpp)
+  src/diff.cpp
+  src/spill_diff.cpp)
 target_include_directories(nkdiff PUBLIC include)
 target_compile_options(nkdiff PRIVATE -Wall -Wextra -O3)
 if(NKDIFF_NATIVE)
@@ -40,4 +42,29 @@ add_test(NAME nkdiff_tests COMMAND nkdiff_tests)
 
 add_executable(nkdiff_bench bench/bench.cpp)
 target_link_libraries(nkdiff_bench PRIVATE nkdiff)
-target_compile_options(nkdiff_bench PRIVATE -O3 -march=native)
+target_compile_options(nkdiff_bench PRIVATE -O3)
+
+if(FASTCMP_BUILD_APP)
+  # Arrow C++: either an installed Arrow (find_package) or a prebuilt tree given by
+  # ARROW_INCLUDE_DIR + ARROW_LIB_DIR (e.g. the libraries shipped in a pyarrow wheel,
+  # handy for development).
+  if(ARROW_INCLUDE_DIR AND ARROW_LIB_DIR)
+    add_library(fastcmp_arrow INTERFACE)
+    target_include_directories(fastcmp_arrow SYSTEM INTERFACE ${ARROW_INCLUDE_DIR})
+    target_link_directories(fastcmp_arrow INTERFACE ${ARROW_LIB_DIR})
+    target_link_libraries(fastcmp_arrow INTERFACE parquet arrow_compute arrow)
+    target_link_options(fastcmp_arrow INTERFACE "-Wl,-rpath,${ARROW_LIB_DIR}")
+  else()
+    find_package(Arrow CONFIG REQUIRED)
+    find_package(Parquet CONFIG REQUIRED)
+    find_package(ArrowCompute CONFIG REQUIRED)
+    add_library(fastcmp_arrow INTERFACE)
+    target_link_libraries(fastcmp_arrow INTERFACE Parquet::parquet_shared ArrowCompute::arrow_compute_shared Arrow::arrow_shared)
+  endif()
+  find_package(yaml-cpp REQUIRED)
+  find_package(CLI11 CONFIG REQUIRED)
+  find_package(nlohmann_json CONFIG REQUIRED)
+  add_executable(fastcmp app/main.cpp app/config.cpp app/source.cpp app/align.cpp app/engine.cpp)
+  target_compile_options(fastcmp PRIVATE -Wall -Wextra -O2)
+  target_link_libraries(fastcmp PRIVATE nkdiff fastcmp_arrow yaml-cpp::yaml-cpp CLI11::CLI11 nlohmann_json::nlohmann_json)
+endif()

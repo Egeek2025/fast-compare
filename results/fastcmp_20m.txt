@@ -1,0 +1,9 @@
+fastcmp 0.1.0 (single-pass flow in nkdiff::SpillDiff), 20M vs 20M rows, 60% of rows changed,
+4 cores, data in page cache, --ignore dt,etl_time, output zstd Parquet. Seconds from summary.json.
+input                        read+hash+spill  cancel+write  total   peak RSS  result
+parquet vs parquet           3.7              7.2           10.9    1.7 GB    11,994,499 extra rows per side
+orc vs orc                   3.2              8.2           11.4    1.1 GB    same
+csv vs csv (text)            6.8              9.5           16.4              same
+parquet vs csv, same data    5.3              3.1           8.4               identical, exit 0
+before the refactor (flow inside fastcmp): parquet 12.2, orc 13.7, csv 18.3
+cold page cache: orc read 25.5 s, csv read 23.7 s (disk bound on this machine)

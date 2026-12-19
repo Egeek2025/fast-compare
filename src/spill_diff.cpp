@@ -1,0 +1,335 @@
+#include "nkdiff/spill_diff.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <exception>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+
+#include "nkdiff/encode.h"
+
+namespace nkdiff {
+
+namespace {
+
+// Record layout in a partition: [u64 hash][i8 sign][u32 len][len bytes of encode_row].
+constexpr size_t kHeader = 13;
+
+double now() {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+int hw_threads(int t) {
+  if (t > 0) return t;
+  unsigned h = std::thread::hardware_concurrency();
+  return h ? static_cast<int>(h) : 1;
+}
+
+// Runs fn(item) over [0, n) on `threads` threads; rethrows the first error.
+template <typename Fn>
+void parallel_for(size_t n, int threads, Fn fn) {
+  std::atomic<size_t> next{0};
+  std::atomic<bool> failed{false};
+  std::exception_ptr err;
+  std::mutex err_mu;
+  auto worker = [&]() {
+    try {
+      for (size_t i; !failed && (i = next.fetch_add(1)) < n;) fn(i);
+    } catch (...) {
+      std::lock_guard<std::mutex> g(err_mu);
+      if (!err) err = std::current_exception();
+      failed = true;
+    }
+  };
+  const int t = static_cast<int>(std::min<size_t>(static_cast<size_t>(threads), std::max<size_t>(n, 1)));
+  if (t <= 1) {
+    worker();
+  } else {
+    std::vector<std::thread> ts;
+    for (int i = 0; i < t; ++i) ts.emplace_back(worker);
+    for (auto& th : ts) th.join();
+  }
+  if (err) std::rethrow_exception(err);
+}
+
+}  // namespace
+
+int suggest_partitions(uint64_t estimated_spill_bytes, uint64_t memory_budget, int threads) {
+  // A partition being cancelled needs its bytes plus a hash table: budget ~3x.
+  uint64_t per_part = std::max<uint64_t>(memory_budget / static_cast<uint64_t>(hw_threads(threads)) / 3, 16ULL << 20);
+  uint64_t want = estimated_spill_bytes / per_part + 1;
+  int p = 16;
+  while (static_cast<uint64_t>(p) < want && p < 4096) p <<= 1;
+  return p;
+}
+
+// ---------------------------------------------------------------- partition store
+
+struct SpillDiff::Store {
+  struct Part {
+    std::mutex mu;
+    FILE* f = nullptr;
+    std::string path;
+    std::string mem;  // in-memory mode
+    uint64_t bytes = 0;
+  };
+  bool in_memory;
+  std::vector<Part> parts;
+  std::atomic<uint64_t> rows_in[2] = {0, 0};
+  std::atomic<int> open_feeders{0};
+  bool finished = false;
+
+  Store(const std::string& dir, int n) : in_memory(dir.empty()), parts(static_cast<size_t>(n)) {
+    for (int p = 0; p < n; ++p) parts[static_cast<size_t>(p)].path = dir + "/nkdiff-p" + std::to_string(p) + ".spill";
+  }
+  ~Store() {
+    for (auto& p : parts) {
+      if (p.f) std::fclose(p.f);
+      if (!in_memory && p.bytes) std::remove(p.path.c_str());
+    }
+  }
+  void append(int i, const std::string& buf) {
+    Part& p = parts[static_cast<size_t>(i)];
+    std::lock_guard<std::mutex> g(p.mu);
+    if (in_memory) {
+      p.mem.append(buf);
+    } else {
+      if (!p.f) {
+        p.f = std::fopen(p.path.c_str(), "wb");
+        if (!p.f) throw std::runtime_error("cannot create spill file " + p.path);
+      }
+      if (std::fwrite(buf.data(), 1, buf.size(), p.f) != buf.size())
+        throw std::runtime_error("write to " + p.path + " failed (disk full?)");
+    }
+    p.bytes += buf.size();
+  }
+  void close_files() {
+    for (auto& p : parts)
+      if (p.f) {
+        int rc = std::fclose(p.f);
+        p.f = nullptr;
+        if (rc != 0) throw std::runtime_error("closing " + p.path + " failed (disk full?)");
+      }
+  }
+  std::string take(int i) {
+    Part& p = parts[static_cast<size_t>(i)];
+    std::string all;
+    if (p.bytes == 0) return all;
+    if (in_memory) {
+      all.swap(p.mem);
+      return all;
+    }
+    FILE* f = std::fopen(p.path.c_str(), "rb");
+    if (!f) throw std::runtime_error("cannot open " + p.path);
+    all.resize(p.bytes);
+    size_t got = std::fread(all.data(), 1, all.size(), f);
+    std::fclose(f);
+    if (got != all.size()) throw std::runtime_error("short read of " + p.path);
+    std::remove(p.path.c_str());
+    p.bytes = 0;
+    return all;
+  }
+};
+
+SpillDiff::SpillDiff(Schema schema, SpillDiffOptions opts) : schema_(std::move(schema)), opts_(std::move(opts)) {
+  const int n = opts_.partitions;
+  if (n < 1 || n > (1 << 20) || (n & (n - 1))) throw std::invalid_argument("partitions must be a power of two");
+  while ((1 << pbits_) < n) ++pbits_;
+  store_ = std::make_unique<Store>(opts_.spill_dir, n);
+}
+
+SpillDiff::~SpillDiff() = default;
+
+uint64_t SpillDiff::spill_bytes() const {
+  uint64_t n = 0;
+  for (const auto& p : store_->parts) n += p.bytes;
+  return n;
+}
+
+// ---------------------------------------------------------------- feeder
+
+struct SpillDiff::Feeder::State {
+  SpillDiff* owner;
+  std::vector<std::string> buf;
+  std::vector<uint64_t> hashes;
+  uint64_t rows[2] = {0, 0};
+  bool open = true;
+};
+
+SpillDiff::Feeder::Feeder(SpillDiff* owner) : s_(std::make_unique<State>()) {
+  s_->owner = owner;
+  s_->buf.resize(owner->store_->parts.size());
+  ++owner->store_->open_feeders;
+}
+SpillDiff::Feeder::Feeder(Feeder&&) noexcept = default;
+SpillDiff::Feeder& SpillDiff::Feeder::operator=(Feeder&& o) noexcept {
+  if (this != &o) {
+    try { close(); } catch (...) {}
+    s_ = std::move(o.s_);
+  }
+  return *this;
+}
+SpillDiff::Feeder::~Feeder() {
+  try { close(); } catch (...) {}
+}
+
+SpillDiff::Feeder SpillDiff::feeder() {
+  if (store_->finished) throw std::logic_error("SpillDiff: feeder() after finish()");
+  return Feeder(this);
+}
+
+void SpillDiff::Feeder::add(Side side, const Batch& batch) {
+  if (!s_ || !s_->open) throw std::logic_error("SpillDiff::Feeder::add after close");
+  SpillDiff& d = *s_->owner;
+  const Schema& schema = d.schema_;
+  if (batch.columns.size() != schema.num_columns()) throw std::invalid_argument("batch does not match the schema");
+  const size_t n = batch.num_rows;
+  if (n == 0) return;
+  s_->hashes.resize(n);
+  hash_rows(schema, batch, d.opts_.hash, s_->hashes.data());
+  const int pbits = d.pbits_;
+  const char sign = side == Side::LeftExtra ? 1 : -1;
+  const size_t flush = d.opts_.flush_bytes;
+  for (size_t r = 0; r < n; ++r) {
+    const uint64_t h = s_->hashes[r];
+    const size_t p = pbits ? static_cast<size_t>(h >> (64 - pbits)) : 0;
+    std::string& out = s_->buf[p];
+    const size_t at = out.size();
+    out.append(kHeader, '\0');
+    std::memcpy(&out[at], &h, 8);
+    out[at + 8] = sign;
+    encode_row(schema, batch, r, d.opts_.hash.normalize_float, out);
+    const uint32_t len = static_cast<uint32_t>(out.size() - at - kHeader);
+    std::memcpy(&out[at + 9], &len, 4);
+    if (out.size() >= flush) {
+      d.store_->append(static_cast<int>(p), out);
+      out.clear();
+    }
+  }
+  s_->rows[side == Side::LeftExtra ? 0 : 1] += n;
+}
+
+void SpillDiff::Feeder::close() {
+  if (!s_ || !s_->open) return;
+  s_->open = false;
+  Store& st = *s_->owner->store_;
+  st.rows_in[0] += s_->rows[0];
+  st.rows_in[1] += s_->rows[1];
+  --st.open_feeders;
+  for (size_t p = 0; p < s_->buf.size(); ++p)
+    if (!s_->buf[p].empty()) {
+      st.append(static_cast<int>(p), s_->buf[p]);
+      std::string().swap(s_->buf[p]);
+    }
+}
+
+// ---------------------------------------------------------------- finish
+
+SpillDiffStats SpillDiff::finish(DiffSink& sink) {
+  std::mutex mu;
+  sink.begin(schema_);
+  auto st = run_finish([&](int, const std::function<void(DiffSink&)>& rows) {
+    std::lock_guard<std::mutex> g(mu);
+    rows(sink);
+  });
+  sink.finish();
+  return st;
+}
+
+SpillDiffStats SpillDiff::finish(const SinkFactory& make_sink) {
+  return run_finish([&](int p, const std::function<void(DiffSink&)>& rows) {
+    std::unique_ptr<DiffSink> sink = make_sink(p);
+    if (!sink) throw std::invalid_argument("SpillDiff: sink factory returned null");
+    sink->begin(schema_);
+    rows(*sink);
+    sink->finish();
+  });
+}
+
+SpillDiffStats SpillDiff::run_finish(
+    const std::function<void(int, const std::function<void(DiffSink&)>&)>& emit) {
+  Store& st = *store_;
+  if (st.finished) throw std::logic_error("SpillDiff: finish() called twice");
+  if (st.open_feeders.load() != 0) throw std::logic_error("SpillDiff: close every feeder before finish()");
+  st.finished = true;
+  st.close_files();
+
+  SpillDiffStats res;
+  res.partitions = opts_.partitions;
+  res.rows_in[0] = st.rows_in[0];
+  res.rows_in[1] = st.rows_in[1];
+  res.spill_bytes = spill_bytes();
+  const double t0 = now();
+  std::mutex stat_mu;
+
+  parallel_for(st.parts.size(), hw_threads(opts_.threads), [&](size_t pi) {
+    const int p = static_cast<int>(pi);
+    std::string all = st.take(p);
+    if (all.empty()) return;
+    size_t nrec = 0;
+    for (size_t pos = 0; pos < all.size(); ++nrec) {
+      uint32_t len;
+      std::memcpy(&len, &all[pos + 9], 4);
+      pos += kHeader + len;
+    }
+    // Open addressing on a remix of the hash: the partition already fixed its top bits.
+    struct E { uint64_t h; const char* p; uint32_t len; int64_t net; };
+    size_t cap = 16;
+    while (cap < nrec * 2) cap <<= 1;
+    std::vector<E> table(cap, E{0, nullptr, 0, 0});
+    const size_t mask = cap - 1;
+    uint64_t collisions = 0;
+    for (size_t pos = 0; pos < all.size();) {
+      uint64_t h;
+      std::memcpy(&h, &all[pos], 8);
+      const int8_t sign = static_cast<int8_t>(all[pos + 8]);
+      uint32_t len;
+      std::memcpy(&len, &all[pos + 9], 4);
+      const char* rp = all.data() + pos + kHeader;
+      pos += kHeader + len;
+      size_t s = static_cast<size_t>(mix64(h)) & mask;
+      while (true) {
+        E& e = table[s];
+        if (!e.p) { e = E{h, rp, len, sign}; break; }
+        if (e.h == h) {
+          if (e.len == len && std::memcmp(e.p, rp, len) == 0) { e.net += sign; break; }
+          ++collisions;
+        }
+        s = (s + 1) & mask;
+      }
+    }
+    size_t ndiff = 0;
+    uint64_t drows[2] = {0, 0}, ddist[2] = {0, 0};
+    for (const E& e : table)
+      if (e.p && e.net != 0) {
+        ++ndiff;
+        const int side = e.net > 0 ? 0 : 1;
+        drows[side] += static_cast<uint64_t>(e.net > 0 ? e.net : -e.net);
+        ++ddist[side];
+      }
+    if (ndiff > 0) {
+      emit(p, [&](DiffSink& sink) {
+        sink.reserve(ndiff);
+        for (const E& e : table) {
+          if (!e.p || e.net == 0) continue;
+          const Side side = e.net > 0 ? Side::LeftExtra : Side::RightExtra;
+          sink.on_row(side, static_cast<uint64_t>(e.net > 0 ? e.net : -e.net), e.p, e.len);
+        }
+      });
+    }
+    std::lock_guard<std::mutex> g(stat_mu);
+    res.hash_collisions += collisions;
+    for (int s = 0; s < 2; ++s) {
+      res.diff_rows[s] += drows[s];
+      res.diff_distinct[s] += ddist[s];
+    }
+  });
+  res.seconds_finish = now() - t0;
+  return res;
+}
+
+}  // namespace nkdiff

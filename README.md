@@ -1,9 +1,9 @@
-# nkdiff：无主键大表的多重集差异比对核心库
+# fast-compare：无主键大表的差异比对（核心库 nkdiff + 命令行工具 fastcmp）
 
 两张结构相同、没有主键、允许完全重复行的表，算出“左表净多出哪些行、各多几份”和“右表净多出哪些行、各多几份”。
 实现了设计里的阶段一到三，阶段四提供可插拔的输出接口（内存、CSV、列式分批），不绑定任何引擎。
 
-## 为什么用 C++17、为什么这样分层
+## 核心库的分层（核心库本身只需 C++17，命令行工具用 C++20）
 
 * 主流列式引擎（ClickHouse、Doris、StarRocks、DuckDB、Velox）都是 C++，以后做成 UDF、聚合函数或扩展时可以直接链接；Spark 可以通过 JNI + Arrow 调用。
 * 不依赖任何第三方库（哈希自己实现，测试框架自带），方便嵌入。
@@ -18,9 +18,10 @@ include/nkdiff/
   fingerprint.h  阶段二：分桶与四项桶指纹、剪枝
   cancel.h       阶段三：桶内多重集抵消（按哈希 + 行字节精确比对）
   sink.h         阶段四接口：DiffSink + MemorySink / CsvSink / ColumnarSink / CountingSink
-  diff.h         端到端驱动 diff_tables()，以及只算指纹的 fingerprint_table()
+  diff.h         两遍流程 diff_tables()：先比桶指纹、只重读不一致的桶（差异少时用），以及只算指纹的 fingerprint_table()
+  spill_diff.h   单遍流程 SpillDiff：只读一遍，按哈希分区落盘（或放内存），再逐分区精确抵消（差异多或数据只能读一遍时用）
 src/             对应实现
-tests/           单元测试（19 个用例）
+tests/           单元测试（24 个用例）和 fastcmp 端到端测试 e2e.py
 bench/           生成数据的基准测试
 results/         本机跑出的基准结果原文
 ```
@@ -71,7 +72,7 @@ XOR 会把成对的相同哈希抵消掉。例如左表 `{A, A}`、右表 `{B, B
 
 ## 测试
 
-`./build/nkdiff_tests`：19 个用例、458 项检查全部通过；ASan + UBSan 构建下也全部通过。覆盖：
+`./build/nkdiff_tests`：24 个用例、685 项检查全部通过；ASan + UBSan 构建下也全部通过。覆盖：
 
 * NULL / 空串 / 0 / 字符串 `'NULL'` 互不相同；列顺序、字符串边界、字符串长度
 * 浮点 `-0.0` 与 NaN 的规范化；分批方式不影响哈希；行编码可还原
@@ -82,6 +83,7 @@ XOR 会把成对的相同哈希抵消掉。例如左表 `{A, A}`、右表 `{B, B
 * NULL 变化；强制哈希碰撞下仍精确
 * 60 组随机数据（小值域、大量重复，随机删、改、插、加重复，随机桶位数、分区数、线程数、内存预算）与 `std::map` 参考实现逐行比对
 * 内存预算很小时自动分多轮；CSV 与列式输出格式
+* 单遍流程 SpillDiff：40 组随机数据（1 到 256 个分区、落盘和内存两种、1 到 4 个并发喂数器）与参考实现逐行比对；强制哈希碰撞；每个分区一个输出对象；两边一致和空输入；误用（分区数不是 2 的幂、喂数器没关就 finish、finish 两次）会报错
 
 ## 基准测试（本机：4 核 Xeon 2.1GHz、AVX-512、15 GB 内存，数据在内存中）
 
@@ -103,6 +105,88 @@ XOR 会把成对的相同哈希抵消掉。例如左表 `{A, A}`、右表 `{B, B
 * 对照：朴素的全表精确哈希表差集（单线程），每边 1000 万行要 15～16 s，并且要把约 1000 万个不同行全部放进内存。本库单线程在差异少时是 2.4 s，差异 1% 时是 11.5 s，优势随差异量变大而缩小。
 * 阶段一纯哈希：单线程约 2000 万行/秒、2 GB/s 列式数据。
 * 按线性外推，每边 1 亿行、4 线程，阶段一+二约 3 s（不含读盘和解压，实际瓶颈通常在 I/O）。
+
+### 单遍比对接口 SpillDiff（spill_diff.h）
+
+fastcmp 的主流程就在这个接口里，引擎里的比对函数（Doris、ClickHouse 等）也用它，只是数据来源和输出换成引擎自己的。不依赖 Arrow。
+
+```cpp
+nkdiff::SpillDiffOptions opt;
+opt.spill_dir = "/fast/tmp";   // 留空则分区放在内存里
+opt.partitions = nkdiff::suggest_partitions(estimated_bytes, 8ULL << 30, threads);
+nkdiff::SpillDiff d(schema, opt);
+
+// 每个线程一个喂数器，可以并发
+auto f = d.feeder();
+f.add(nkdiff::Side::LeftExtra, left_batch);    // 左表的一批
+f.add(nkdiff::Side::RightExtra, right_batch);  // 右表的一批
+f.close();
+
+// 全部喂完后：一个输出对象（调用串行），或者每个分区一个（并行）
+nkdiff::SpillDiffStats st = d.finish([&](int partition) { return make_my_sink(partition); });
+```
+
+输出对象实现 `DiffSink`：`begin()`、`reserve(行数)`、每个差异行一次 `on_row(侧, 份数, 编码后的行)`、`finish()`。编码后的行可以用 `decode_row()` 还原，也可以像 fastcmp 那样直接解码进自己的列缓冲。
+
+## fastcmp 命令行工具（第一期）
+
+`fastcmp` 比对两个本地目录或文件（Parquet、ORC、CSV/DSV），把两边多出来的行写成一个 Parquet 目录。不需要主键：同样的行出现几次就比几次（多重集）。只读一遍数据：读的同时按行哈希分区落盘，再逐个分区抵消，剩下的就是差异。
+
+```
+fastcmp diff --left /data/a --right /data/b -o /data/diff_ab \
+  --ignore etl_time --case-insensitive
+```
+
+退出码：0 表示两边一致，1 表示有差异，2 表示出错（出错时不留下半成品输出）。
+
+输出目录：
+
+- `diff/part-NNNNN.parquet`：差异行。`_side` 是 `left` 或 `right`，`_count` 是这一行在该侧多出的次数，后面是比对的列。
+- `summary.json`：行数、差异行数、各阶段耗时、输入文件清单（大小和修改时间）、所用选项、跳过的列。
+- `schema.json`：每列两侧的原始类型、统一后的比对类型和规则。
+- `_SUCCESS`：写完的标记。先写到同级的临时目录，完成后一次改名，所以看到目录就说明结果完整。
+
+常用选项：`--compare a,b,c` 只比这些列；`--ignore` 排除非业务列；`--rename right.ORDER_ID=order_id`；`--by-position` 按列位置配对；`--trim-strings`、`--empty-as-null`；`--left-delimiter '|'`、`--right-delimiter '\x01'`；`--memory 8GB` 决定分区数；`--spill-dir` 指定落盘目录；`--overwrite`。复杂的比对可以写成 YAML，用 `--config job.yaml`，样例见 `app/example.yaml`。
+
+类型统一的规则（详见 `schema.json` 的 `rule`）：
+
+- 整数不同宽度按 int64 比；整数和小数按 float64 比；decimal 不同精度按值比（1.20 等于 1.2000）。
+- 时间戳统一到更细的单位，带时区的按 UTC 时刻比；不带时区的默认按 UTC 解释。
+- 浮点按值精确比较，-0.0 等于 0.0，NaN 等于 NaN。
+- 一边是 CSV 时，按另一边的类型解析 CSV；两边都是 CSV 时按文本比（`1.0` 和 `1` 不同），`--csv-typed` 可改成按类型比。
+- CSV 里不加引号的空字段和 `\N` 是 NULL，加引号的 `""` 是空串（Spark、pyarrow、DuckDB 写出的 CSV 都是这样）。Hive 文本表在 YAML 里设 `strings_can_be_null: false`，这时只有 `\N` 是 NULL。
+- 嵌套类型（list、struct、map）不比，记在 `summary.json` 的 `columns_skipped`。
+
+### 构建
+
+需要 C++20 编译器（GCC 11+ 或 Clang 14+）、Arrow C++（含 Parquet、compute、ORC）、yaml-cpp、CLI11、nlohmann-json。
+
+```
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release        # 用系统安装的 Arrow
+cmake --build build -j
+```
+
+开发时也可以直接用 pyarrow 轮子里带的 Arrow 库：`-DARROW_INCLUDE_DIR=<pyarrow>/include -DARROW_LIB_DIR=<pyarrow>`。`NKDIFF_NATIVE` 默认关闭，构建出的程序可以在同架构的其他 Linux 机器上运行；只在本机用时可以打开。
+
+### 测试
+
+- `tests/e2e.py`：13 个端到端场景，每个都用 DuckDB 的 `EXCEPT ALL` 逐行核对：各种类型和边界值（NULL、空串、NaN、-0.0、decimal 精度、时间戳单位和时区、重复行）、20 万行随机数据配不同分区数和线程数、Parquet 对 CSV、CSV 对 CSV、ORC 对 Parquet、两边一致、列选项、字符串选项、嵌套列、覆盖输出、错误输入、YAML、CSV 的 NULL 约定。在 AddressSanitizer 和 UBSan 下也全部通过。
+
+```
+python tests/e2e.py --bin build/fastcmp
+```
+
+### 速度（2000 万行对 2000 万行，60% 的行有改动，4 核，数据已在页缓存）
+
+| 输入 | 读取+哈希+落盘 | 抵消+写出 | 合计 | 峰值内存 |
+|---|---|---|---|---|
+| Parquet 对 Parquet | 3.7 秒 | 7.2 秒 | 10.9 秒 | 1.7 GB |
+| ORC 对 ORC | 3.2 秒 | 8.2 秒 | 11.4 秒 | 1.1 GB |
+| CSV 对 CSV（按文本） | 6.8 秒 | 9.5 秒 | 16.4 秒 | |
+| Parquet 对 CSV | 5.2 秒 | 8.5 秒 | 13.7 秒 | |
+| 同一份数据 Parquet 对 CSV（一致） | 5.3 秒 | 3.1 秒 | 8.4 秒 | |
+
+两边各多出 11,994,499 行，和原型、DuckDB 的结果一致；输出 zstd 压缩 32 个文件，共 542 MB。冷启动时（数据不在页缓存）读取受磁盘速度限制，这台机器上 ORC 读取要 25 秒。
 
 ## 第四阶段和接入引擎的待定问题
 
