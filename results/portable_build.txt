@@ -1,0 +1,17 @@
+Portable vs -march=native, same machine (4-core Xeon with AVX-512), 2026-12-19.
+
+fastcmp, 20M vs 20M rows, 60% changed, Parquet, 4 runs each (total seconds):
+  portable build (runtime dispatch of the hash loop): 10.62 10.97 9.60 10.62
+  NKDIFF_NATIVE=ON (-march=native):                   10.82 10.73 10.71 11.17
+
+nkdiff_bench, single-thread hashing of 10M rows:
+  portable, no dispatch:      16.2 M rows/s
+  portable, runtime dispatch: 22.3 - 24.4 M rows/s (GCC 14), 24.6 M rows/s (Clang 18)
+  -march=native:              18.1 - 20.3 M rows/s
+
+ARM64 (aarch64-linux-gnu-g++-14, run under qemu-aarch64 8.2):
+  nkdiff_tests 25/25 pass, including golden_hashes_are_stable_across_platforms;
+  tests/e2e.py 13/13 pass with the ARM64 fastcmp against DuckDB;
+  same 2.5M+2.5M-row input diffed on x86-64 and ARM64 with 64 partitions:
+  identical output file names and identical rows in every partition.
+  Speed was not measured on ARM64: qemu emulation says nothing about real ARM hardware.

@@ -21,7 +21,7 @@ include/nkdiff/
   diff.h         两遍流程 diff_tables()：先比桶指纹、只重读不一致的桶（差异少时用），以及只算指纹的 fingerprint_table()
   spill_diff.h   单遍流程 SpillDiff：只读一遍，按哈希分区落盘（或放内存），再逐分区精确抵消（差异多或数据只能读一遍时用）
 src/             对应实现
-tests/           单元测试（24 个用例）和 fastcmp 端到端测试 e2e.py
+tests/           单元测试（25 个用例）和 fastcmp 端到端测试 e2e.py
 bench/           生成数据的基准测试
 results/         本机跑出的基准结果原文
 ```
@@ -72,7 +72,7 @@ XOR 会把成对的相同哈希抵消掉。例如左表 `{A, A}`、右表 `{B, B
 
 ## 测试
 
-`./build/nkdiff_tests`：24 个用例、685 项检查全部通过；ASan + UBSan 构建下也全部通过。覆盖：
+`./build/nkdiff_tests`：25 个用例、688 项检查全部通过；ASan + UBSan 构建下也全部通过。覆盖：
 
 * NULL / 空串 / 0 / 字符串 `'NULL'` 互不相同；列顺序、字符串边界、字符串长度
 * 浮点 `-0.0` 与 NaN 的规范化；分批方式不影响哈希；行编码可还原
@@ -166,7 +166,26 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release        # 用系统安装的 Arrow
 cmake --build build -j
 ```
 
-开发时也可以直接用 pyarrow 轮子里带的 Arrow 库：`-DARROW_INCLUDE_DIR=<pyarrow>/include -DARROW_LIB_DIR=<pyarrow>`。`NKDIFF_NATIVE` 默认关闭，构建出的程序可以在同架构的其他 Linux 机器上运行；只在本机用时可以打开。
+开发时也可以直接用 pyarrow 轮子里带的 Arrow 库：`-DARROW_INCLUDE_DIR=<pyarrow>/include -DARROW_LIB_DIR=<pyarrow>`。
+
+#### x86-64 和 ARM64 通用构建
+
+- 默认构建不按本机 CPU 编译（`NKDIFF_NATIVE` 默认关闭），程序可以拷到同架构的任何 Linux 机器上运行。
+- x86-64 上哈希循环在运行时选指令集：同一个程序里有 AVX-512、AVX2 和基础三份，启动时按 CPU 选一份。所以通用构建不慢：2000 万行实测 10.6 秒，按本机 CPU 编译是 10.8 秒；单线程哈希 2240 万到 2440 万行每秒，本机编译 1810 万到 2030 万行每秒（同一台机器两次测量）。
+- ARM64 的基础指令集里已有 NEON，用一份代码即可。
+- 哈希和行编码只用整数运算，要求小端字节序（x86-64 和 ARM64 都是），编译时会检查。单元测试 `golden_hashes_are_stable_across_platforms` 固定了一组输入的哈希值，x86-64（GCC、Clang、AVX-512）和 ARM64 上都必须算出同样的数。
+
+在 x86-64 机器上交叉编译 ARM64，并用 qemu 跑测试：
+
+```
+sudo apt install g++-14-aarch64-linux-gnu qemu-user
+cmake -S . -B build-arm64 -DCMAKE_TOOLCHAIN_FILE=cmake/aarch64-linux-gnu.cmake \
+  -DCMAKE_FIND_ROOT_PATH=<ARM64 版 yaml-cpp、CLI11、nlohmann-json 的安装目录> \
+  -DARROW_INCLUDE_DIR=<ARM64 pyarrow>/include -DARROW_LIB_DIR=<ARM64 pyarrow>
+cmake --build build-arm64 && ctest --test-dir build-arm64      # ctest 自动经 qemu 运行
+```
+
+只编核心库时加 `-DFASTCMP_BUILD_APP=OFF`，就不需要 Arrow 和其他依赖。
 
 ### 测试
 

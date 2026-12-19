@@ -1,0 +1,22 @@
+fastcmp 0.1.0 (fast-compare main 8938f6f), 100M vs 100M rows, 60% of rows changed,
+two partitions of one table, --ignore dt,etl_time, 4 cores, 15 GB RAM, page cache dropped before each run.
+Defaults: memory 4GB -> 128 partitions, output zstd Parquet.
+
+input                    total   read+hash+spill  cancel+write  peak RSS  spill    output
+parquet vs parquet       56.0 s  19.8 s           36.2 s        1.9 GB    21.6 GB  2.7 GB, 128 files
+  (2nd run, cold cache)  56.1 s  20.6 s           35.4 s        1.9 GB
+parquet vs csv (11 GB)   59.6 s  24.2 s           35.2 s        1.9 GB    21.6 GB  2.7 GB
+
+Result (both inputs): left 59,991,272 extra rows (59,633,211 distinct),
+right 59,991,272 extra rows (59,940,249 distinct).
+
+Check (verify.py): gen.py makes every row a function of (key, variant), so the exact
+expected difference is computed in closed form; every one of the 119,573,460 output
+rows was mapped back to (key, variant) and the full lists of (key, variant, count)
+per side matched exactly; 4,000 sampled rows were regenerated and matched in every
+column. The checker was first validated on the 20M data, where DuckDB EXCEPT ALL had
+confirmed the result, and it reports a mismatch when given the wrong parameters.
+DuckDB EXCEPT ALL itself was not run at 100M: at 20M it needed ~10 GB of RAM.
+
+CSV vs CSV at 100M was not run: two 11 GB CSV sides plus ~22 GB of spill did not fit
+in the ~47 GB of disk left in this session.

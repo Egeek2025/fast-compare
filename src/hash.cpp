@@ -4,6 +4,23 @@
 #include <stdexcept>
 #include <type_traits>
 
+// Hashes and the row encoding read and write integers with memcpy, i.e. in the
+// machine's byte order. Every supported target (x86-64, aarch64) is little-endian,
+// and tests/test_main.cpp pins golden hash values so any other target that builds
+// must also produce the same numbers.
+static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "nkdiff assumes a little-endian target");
+
+// Runtime dispatch for the hash loop: on x86-64 the compiler emits an AVX-512, an
+// AVX2 and a baseline copy of hash_rows() and the loader picks one for the CPU it
+// runs on, so a portable build hashes as fast as a -march=native one. The results are
+// bit-identical (integer math only; checked by the golden test). Other targets
+// (aarch64 has NEON in its baseline) and NKDIFF_NATIVE builds use one copy.
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(NKDIFF_NO_DISPATCH) && !defined(__AVX2__)
+#define NKDIFF_HASH_CLONES __attribute__((target_clones("arch=x86-64-v4", "arch=x86-64-v3", "default")))
+#else
+#define NKDIFF_HASH_CLONES
+#endif
+
 namespace nkdiff {
 
 uint64_t hash_bytes(const char* p, size_t n, uint64_t seed) {
@@ -43,7 +60,7 @@ inline uint64_t load_fixed(T v) {
 // NULL :  h = mix64(rotl(h, 29) + null_seed)
 // Both branches are computed and blended so the loop stays branch-free.
 template <typename T>
-void fold_fixed(uint64_t* __restrict h, const T* __restrict v, const uint8_t* __restrict valid,
+[[gnu::always_inline]] inline void fold_fixed(uint64_t* __restrict h, const T* __restrict v, const uint8_t* __restrict valid,
                 size_t n, uint64_t seed, uint64_t nseed) {
   if (!valid) {
     for (size_t i = 0; i < n; ++i) {
@@ -60,7 +77,7 @@ void fold_fixed(uint64_t* __restrict h, const T* __restrict v, const uint8_t* __
   }
 }
 
-void fold_double(uint64_t* __restrict h, const double* __restrict v, const uint8_t* __restrict valid,
+[[gnu::always_inline]] inline void fold_double(uint64_t* __restrict h, const double* __restrict v, const uint8_t* __restrict valid,
                  size_t n, uint64_t seed, uint64_t nseed, bool normalize) {
   if (!valid) {
     for (size_t i = 0; i < n; ++i) {
@@ -91,6 +108,7 @@ void fold_string(uint64_t* h, const int64_t* off, const char* data, const uint8_
 
 }  // namespace
 
+NKDIFF_HASH_CLONES
 void hash_rows(const Schema& schema, const Batch& batch, const HashOptions& opt, uint64_t* out) {
   const size_t n = batch.num_rows;
   if (batch.columns.size() != schema.num_columns()) throw std::invalid_argument("batch/schema column count mismatch");

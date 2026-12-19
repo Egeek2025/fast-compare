@@ -1,6 +1,7 @@
 // Unit tests for nkdiff. Self-contained (no test framework dependency).
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <memory>
 #include <cstdio>
 #include <functional>
@@ -24,6 +25,8 @@
 #include <thread>
 
 using namespace nkdiff;
+
+
 
 static int g_failed = 0, g_checks = 0;
 #define CHECK(cond)                                                        \
@@ -422,6 +425,55 @@ TEST(passes_respect_budget) {
   CHECK(st.passes > 1);
   CHECK(sink.rows().size() == 4000);
   CHECK(sink_to_net(s, sink) == reference_diff(s, left, right));
+}
+
+// ---------------------------------------------------------------- golden values
+// Fixed inputs whose hashes must be identical on every platform and compiler (x86-64,
+// aarch64; with or without -march=native). If one of these numbers changes, hashes
+// written by one build no longer match another (for example fingerprint files made
+// on two machines), so treat a change here as a format break.
+static std::vector<Row> golden_rows() {
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  std::vector<Row> rows;
+  rows.push_back(R5(0, "", 0.0, 0, false));
+  rows.push_back(R5(-1, "a", -0.0, -1, true));
+  rows.push_back(R5(std::numeric_limits<int64_t>::min(), "\xe6\x95\xb0\xe6\x8d\xae", nan, 2147483647, true));
+  rows.push_back(R5(std::numeric_limits<int64_t>::max(), "exactly8", 1e300, -2147483647, false));
+  rows.push_back(R5(42, "fifteen chars!!", -1.5, 7, true));
+  rows.push_back({Value::null(), Value::null(), Value::null(), Value::null(), Value::null()});
+  rows.push_back(R5(1, nullptr, 3.25, 0, false));
+  std::string bytes;
+  for (int c = 0; c < 256; ++c) bytes.push_back(static_cast<char>(c));  // high bytes: char signedness must not matter
+  rows.push_back({Value::int64(9), Value::str(bytes), Value::float64(2.5), Value::int64(3), Value::boolean(true)});
+  return rows;
+}
+
+TEST(golden_hashes_are_stable_across_platforms) {
+  Schema s = mixed_schema();
+  std::vector<Row> rows = golden_rows();
+  OwnedBatch b(s);
+  for (const auto& r : rows) b.append_row(r);
+  std::vector<uint64_t> h(rows.size());
+  hash_rows(s, b.view(), HashOptions{}, h.data());
+  uint64_t enc = 0;  // hash of all encodings, pins the row encoding too
+  for (size_t i = 0; i < rows.size(); ++i) {
+    std::string e;
+    encode_row(s, b.view(), i, true, e);
+    enc = hash_bytes(e.data(), e.size(), enc);
+  }
+  const std::vector<uint64_t> want = {
+      0xa3bd17b953935a88ULL, 0x6f6508f4738f7cacULL, 0x9a731813fc6cd256ULL, 0xc67da688fa5e5518ULL,
+      0x0d47e53e96c09235ULL, 0x72a5de31872c683cULL, 0xb5923a7bc7800925ULL, 0xa312f90eaa93a824ULL};
+  const uint64_t want_enc = 0xc78ebc601c351db9ULL;
+  if (std::getenv("NKDIFF_PRINT_GOLDEN")) {
+    for (uint64_t x : h) std::printf("0x%016llxULL, ", static_cast<unsigned long long>(x));
+    std::printf("\nenc 0x%016llxULL\n", static_cast<unsigned long long>(enc));
+  }
+  CHECK(h == want);
+  CHECK(enc == want_enc);
+  CHECK(hash_bytes("fast-compare", 12, 0) == 0xe4741c3cf23d7c7bULL);
+  if (std::getenv("NKDIFF_PRINT_GOLDEN"))
+    std::printf("bytes 0x%016llxULL\n", static_cast<unsigned long long>(hash_bytes("fast-compare", 12, 0)));
 }
 
 // ---------------------------------------------------------------- single-pass SpillDiff
