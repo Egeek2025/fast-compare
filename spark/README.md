@@ -25,6 +25,12 @@ nkdiff 的内存在 JVM 堆外，Spark 不计入，所以要相应调大 `spark.
 
 两边列数、列名（不区分大小写）和类型必须一致。支持 BIGINT、INT、SMALLINT、TINYINT、DOUBLE、FLOAT、BOOLEAN、STRING、BINARY、DATE、TIMESTAMP、TIMESTAMP_NTZ、DECIMAL(≤18)；嵌套类型和更宽的 DECIMAL 会直接报错。
 
+## 按主键比对：NkDelta
+
+`io.fastcompare.spark.NkDelta` 和 `fastcmp delta` / `analyze` 一样：按主键（或没有主键时按整行、整行减排除列）把两边 shuffle 到同一分区，每个分区里用 nkdiff 的 KeyedDiff 配对。`delta(...)` 返回 `_op`（I / U / D）、`_count`、`_changed` 加表的列；`analyze(...)` 不输出行，各任务的统计在 driver 上合并后返回报告 `[JSON, Markdown]`。用法和参数见 [../docs/delta_and_report.md](../docs/delta_and_report.md)。
+
+测试：`python tests/test_spark_delta.py build/nkdiff-spark.jar`，有主键时和 Spark SQL 按主键 `FULL OUTER JOIN`（`<=>`）的结果逐行比（含改了哪些列），没有主键时和 `EXCEPT ALL` 比，并用变更重建新快照核对；Spark 3.5.2（Java 17）上 29 项全部通过。速度测试脚本是 `tests/bench_delta.py`。
+
 ## 构建与部署
 
 ```
@@ -32,7 +38,7 @@ SPARK_JARS=$SPARK_HOME/jars ./build.sh        # 输出 build/nkdiff-spark.jar �
 spark-submit --jars build/nkdiff-spark.jar ...
 ```
 
-- 需要 g++（C++17）和 JDK 17 以上的 javac（产出 Java 17 字节码）。
+- 需要 g++（C++17）、gcc（编 LZ4）和 JDK 17 以上的 javac（产出 Java 17 字节码）。
 - .so 会打进 jar 的 `native/linux-x86_64/` 或 `native/linux-aarch64/`，执行器按自己的架构加载，所以只发 jar 即可。x86 和 ARM 各编一次，把两个 `native/` 目录合进同一个 jar，混合集群也能用一个 jar。
 - .so 静态链接了 libstdc++，只依赖 glibc：在集群里最老的系统上编译即可。
 - 也可以用 `--files libnkdiff_spark.so` 或系统属性 `-Dnkdiff.lib=/abs/path` 指定。

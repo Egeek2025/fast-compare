@@ -35,7 +35,7 @@ std::string jstr(const std::string& s) {
 std::string jnum(double v) {
   if (!std::isfinite(v)) return "null";
   char b[32];
-  std::snprintf(b, sizeof b, "%.6g", v);
+  std::snprintf(b, sizeof b, "%.12g", v);
   return b;
 }
 
@@ -48,6 +48,21 @@ std::string jlist(const std::vector<std::string>& v) {
     first = false;
   }
   return o + "]";
+}
+
+// Fixed-point text for people: fx(1602.75, 0) = "1,603", fx(1.96375, 2) = "1.96".
+std::string fx(double v, int digits) {
+  char b[64];
+  std::snprintf(b, sizeof b, "%.*f", digits, v);
+  std::string s(b), o;
+  const size_t dot = s.find('.');
+  const size_t int_end = dot == std::string::npos ? s.size() : dot;
+  const size_t start = (s[0] == '-') ? 1 : 0;
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (i > start && i < int_end && (int_end - i) % 3 == 0) o += ',';
+    o += s[i];
+  }
+  return o;
 }
 
 double ratio(double a, double b) { return b > 0 ? a / b : 0.0; }
@@ -234,9 +249,9 @@ std::string report_markdown(const ReportInput& in, const KeyedDiffStats& st) {
   o << "每天要写进变更分区的行约占全量的 **" << pct(f.change_rate) << "**";
   if (f.full_bytes > 0) o << "（约 " << bytes_text(f.delta_bytes) << "，全量 " << bytes_text(f.full_bytes) << "）";
   o << "。按“近 1 年每 " << in.checkpoint_days_year1 << " 天一个检查点、之后每 " << in.checkpoint_days_later
-    << " 天一个”存 " << in.retention_years << " 年，约需 " << jnum(f.plan_10y_full) << " 份全量，现在每天存全量是 "
-    << jnum(f.current_10y_full) << " 份，**省 " << pct(f.saving) << "**。";
-  o << "读某一天最多读 " << jnum(in.max_read_full) << " 份全量的话，检查点间隔可设到 " << f.suggested_checkpoint_days
+    << " 天一个”存 " << in.retention_years << " 年，约需 " << fx(f.plan_10y_full, 0) << " 份全量，现在每天存全量是 "
+    << fx(f.current_10y_full, 0) << " 份，**省 " << pct(f.saving) << "**。";
+  o << "读某一天最多读 " << fx(in.max_read_full, 1) << " 份全量的话，检查点间隔可设到 " << f.suggested_checkpoint_days
     << " 天。\n";
   if (st.dup_keys[0] + st.dup_keys[1] > 0) {
     if (identity)
@@ -260,7 +275,7 @@ std::string report_markdown(const ReportInput& in, const KeyedDiffStats& st) {
   o << "| 未变 | " << num(st.unchanged) << " | " << pct(ratio(static_cast<double>(st.unchanged), static_cast<double>(f.base_rows))) << " |\n";
 
   if (!identity && st.updates > 0) {
-    o << "\n## 修改行改了哪些列\n\n每条修改行平均改了 " << jnum(f.avg_changed_columns) << " 列。";
+    o << "\n## 修改行改了哪些列\n\n每条修改行平均改了 " << fx(f.avg_changed_columns, 2) << " 列。";
     o << "“只改了这一列”表示排除这一列后，这些行就不算修改。\n\n";
     o << "| 列 | 改动行数 | 占修改行 | 占匹配行 | 只改了这一列 | 备注 |\n|---|---:|---:|---:|---:|---|\n";
     const uint64_t matched = st.updates + st.unchanged;
@@ -296,7 +311,7 @@ std::string report_markdown(const ReportInput& in, const KeyedDiffStats& st) {
   o << "\n## 存储估算\n\n";
   o << "| 每 k 天一个检查点 | 每年（份全量） | 读一天最多（份全量） |\n|---:|---:|---:|\n";
   const double r = std::min(1.0, f.change_rate);
-  for (int k : {1, 7, 14, 30}) o << "| " << k << " | " << jnum(year_cost(k, r)) << " | " << jnum(1.0 + (k - 1) * r) << " |\n";
+  for (int k : {1, 7, 14, 30}) o << "| " << k << " | " << fx(year_cost(k, r), 0) << " | " << fx(1.0 + (k - 1) * r, 1) << " |\n";
   o << "\n估算按变更分区大小 ≈ 变化行占比 × 全量大小；"
     << (identity ? "没有主键时删除要写整行。" : "删除只写主键（墓碑），忽略不计。") << "\n";
   return o.str();
