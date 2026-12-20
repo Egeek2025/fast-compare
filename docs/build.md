@@ -196,7 +196,7 @@ NATIVE_ONLY=1 JAVA_HOME=/usr/lib/jvm/java-17 OUT=out spark/build.sh
 SPARK_JARS=$SPARK_HOME/jars NATIVE_DIR=out/native OUT=out spark/build.sh   # 不编译，只打包
 ```
 
-JNI 库只依赖 glibc（libstdc++ 静态链接）。用法和部署见 [spark/README.md](../spark/README.md)。
+JNI 库只依赖 glibc（libstdc++ 静态链接）。用法和部署见 [Spark 接口](spark.md)。
 
 ## 测试
 

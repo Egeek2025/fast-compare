@@ -1,0 +1,3 @@
+# Tools that build the documentation site (mkdocs build); not needed to build fastcmp.
+mkdocs==1.6.1
+mkdocs-material==9.8.3

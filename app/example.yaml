@@ -1,4 +1,5 @@
 # fastcmp job file: fastcmp diff --config job.yaml
+# Every field: https://egeek2025.github.io/fast-compare/config/
 left:
   uri: /data/warehouse/orders/dt=2026-12-18
   format: parquet            # parquet | orc | csv (default: from file names)
@@ -27,8 +28,9 @@ columns:
 #     conf: {dfs.client.socket-timeout: "120000"}
 compare:
   mode: multiset
-  trim_strings: false
-  empty_as_null: false
+  normalize:                 # these must sit under normalize: to take effect
+    trim_strings: false
+    empty_as_null: false
 engine:
   threads: 0                 # 0 = all cores
   memory_limit: 8GB
