@@ -8,7 +8,7 @@
 #   --pyarrow   pyarrow (= Arrow C++) version, default 26.0.1
 #   --platform  wheel platform without the arch: manylinux_2_28 (default, glibc >= 2.28,
 #               el8/el9) or manylinux2014 (glibc >= 2.17, el7; last offered by pyarrow 20.0.0)
-# Needs: git, python3 (3.6+), cmake >= 3.16, a C++20 compiler (CXX), nm.
+# Needs: git, python3 (3.6+), cmake >= 3.16 (4.x works too), a C++20 compiler (CXX), nm.
 # Writes DIR/deps.env, which scripts/build.sh reads.
 set -euo pipefail
 
@@ -107,6 +107,7 @@ for d in "${deps[@]}"; do
   esac
   cmake -S "$src/$name" -B "$src/$name/build" -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_INSTALL_LIBDIR=lib \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
     -DCMAKE_CXX_FLAGS="$cxxflags $extra" "${opts[@]}" > "$src/$name.configure.log"
   cmake --build "$src/$name/build" -j "$jobs" > "$src/$name.build.log"
   cmake --install "$src/$name/build" > /dev/null
