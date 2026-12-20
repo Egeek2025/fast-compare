@@ -1,0 +1,63 @@
+site_name: fast-compare 使用手册
+site_url: https://egeek2025.github.io/fast-compare/
+site_description: fastcmp 和 nkdiff-spark 的安装、配置和使用
+repo_url: https://github.com/Egeek2025/fast-compare
+repo_name: Egeek2025/fast-compare
+edit_uri: edit/main/docs/
+docs_dir: docs
+strict: true
+validation:
+  anchors: warn
+  unrecognized_links: warn
+
+theme:
+  name: material
+  language: zh
+  features:
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - toc.follow
+    - search.highlight
+    - content.code.copy
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      toggle: {icon: material/brightness-7, name: 切换到深色}
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      toggle: {icon: material/brightness-4, name: 切换到浅色}
+
+plugins:
+  - search:
+      lang: [zh, en]
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - tables
+  - toc:
+      permalink: true
+      # Unicode anchors, the same as GitHub's (so links work both on GitHub and on the site).
+      slugify: !!python/object/apply:pymdownx.slugs.slugify {kwds: {case: lower}}
+  - pymdownx.superfences
+  - pymdownx.highlight
+  - pymdownx.inlinehilite
+  - pymdownx.details
+
+nav:
+  - 首页: index.md
+  - 入门:
+      - 安装: install.md
+      - 快速上手: quickstart.md
+  - 参考:
+      - 命令行参考: cli.md
+      - 作业文件（YAML）: config.md
+      - 比对规则: rules.md
+      - 输出格式: output.md
+      - 读写 S3 和 HDFS: storage.md
+      - Spark 接口: spark.md
+  - 进阶:
+      - 按主键比对和分析报告: delta_and_report.md
+      - 构建指南: build.md
+      - 存储接入的设计说明: storage_and_iceberg.md
