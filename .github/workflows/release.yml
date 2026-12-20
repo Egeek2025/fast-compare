@@ -1,0 +1,63 @@
+# Push a tag like v0.2.0 to build every package (through ci.yml) and publish them,
+# with SHA256SUMS, as the GitHub Release of that tag.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - id: v
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+
+  publish:
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '{fastcmp-*,nkdiff-spark-jar}'
+          path: release
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd release
+          ls -l
+          cat *.sha256 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          rm -f *.sha256
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cat > notes.md <<NOTES
+          fastcmp $VERSION：自带 Arrow C++ 库（在 lib/ 下）的可执行包，解压到任意目录即可运行 bin/fastcmp。
+
+          | 文件 | 适用系统 | Arrow |
+          |---|---|---|
+          | fastcmp-$VERSION-el7-ARCH.tar.gz | CentOS/RHEL 7 及以后（glibc 2.17+） | 20.0.0 |
+          | fastcmp-$VERSION-el8-ARCH.tar.gz | RHEL/Rocky/Alma 8 及以后（glibc 2.28+） | 26.0.1 |
+          | fastcmp-$VERSION-el9-ARCH.tar.gz | RHEL/Rocky/Alma 9 及以后（glibc 2.34+） | 26.0.1 |
+          | nkdiff-spark-$VERSION.jar | Spark 3.5，x86_64 和 aarch64 执行器 | - |
+
+          ARCH 是 x86_64 或 aarch64。下载后用 \`sha256sum -c SHA256SUMS --ignore-missing\` 校验。构建方法见 docs/build.md。
+          NOTES
+          gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --title "fastcmp $VERSION" --notes-file notes.md

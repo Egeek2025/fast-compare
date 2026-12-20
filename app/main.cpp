@@ -4,7 +4,10 @@
 //
 // Exit codes: 0 = no difference, 1 = differences found, 2 = error.
 #include <CLI/CLI.hpp>
-#include <arrow/compute/initialize.h>
+#include <arrow/util/config.h>
+#if ARROW_VERSION_MAJOR >= 21
+#include <arrow/compute/initialize.h>  // Arrow 21+: compute kernels live in libarrow_compute
+#endif
 #include <arrow/filesystem/api.h>
 #include <nlohmann/json.hpp>
 #include <sys/statvfs.h>
@@ -29,7 +32,10 @@
 namespace fs = std::filesystem;
 using fastcmp::Config;
 
-static const char* kVersion = "0.1.0";
+#ifndef FASTCMP_VERSION
+#define FASTCMP_VERSION "0.1.0"
+#endif
+static const char* kVersion = FASTCMP_VERSION;
 
 namespace {
 
@@ -631,11 +637,13 @@ int main(int argc, char** argv) {
   }
   try {
     if (app.got_subcommand("version")) {
-      std::cout << "fastcmp " << kVersion << std::endl;
+      std::cout << "fastcmp " << kVersion << " (Arrow " << ARROW_VERSION_STRING << ")" << std::endl;
       return 0;
     }
+#if ARROW_VERSION_MAJOR >= 21
     auto st = arrow::compute::Initialize();
     if (!st.ok()) throw std::runtime_error("arrow compute: " + st.ToString());
+#endif
     Config cfg;
     apply(o, cfg);
     const int rc = app.got_subcommand("schema")    ? cmd_schema(cfg)

@@ -2,6 +2,7 @@
 
 #include <arrow/filesystem/localfs.h>
 #include <arrow/io/interfaces.h>
+#include <arrow/result.h>
 #include <arrow/util/config.h>  // ARROW_S3, ARROW_HDFS: whether this Arrow build has them
 #ifdef ARROW_HDFS
 #include <arrow/filesystem/hdfs.h>
@@ -186,7 +187,14 @@ Location resolve(const std::string& in, const StorageConfig& cfg) {
     loc.path = u.path;
     while (loc.path.size() > 1 && loc.path.back() == '/') loc.path.pop_back();
     loc.prefix_ = u.scheme + "://" + u.authority;
-    const std::string key = u.scheme + "|" + authority + "|" + opts.user() + "|" + opts.kerb_ticket();
+#if ARROW_VERSION_MAJOR >= 21
+    const std::string& user = opts.user();
+    const std::string& ticket = opts.kerb_ticket();
+#else  // Arrow 20 (the el7 build) keeps them in connection_config
+    const std::string& user = opts.connection_config.user;
+    const std::string& ticket = opts.connection_config.kerb_ticket;
+#endif
+    const std::string key = u.scheme + "|" + authority + "|" + user + "|" + ticket;
     loc.fs = cached(key, [&] {
       ensure_hadoop_classpath();
       auto r = arrow::fs::HadoopFileSystem::Make(opts, arrow::io::default_io_context());

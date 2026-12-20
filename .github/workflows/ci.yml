@@ -1,0 +1,142 @@
+# Build, test and package fastcmp for el7 / el8 / el9 on x86_64 and aarch64.
+# Runs on pushes to main, on pull requests, by hand, and from release.yml for tags.
+# The packages of every run are kept as workflow artifacts; release.yml publishes them.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      version:
+        description: version string for the packages (the tag without the v)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.version || 'dev' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  core:
+    # Core library alone, with AddressSanitizer and UBSan (no Arrow needed).
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/build.sh --core-only --sanitize --build build-asan
+
+  package:
+    name: ${{ matrix.platform }}-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [el7, el8, el9]
+        arch: [x86_64, aarch64]
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm   # native ARM runner, no emulation
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        id: ver
+        run: |
+          base="$(sed -n 's/^project(fast_compare VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)"
+          v="${{ inputs.version }}"
+          [ -n "$v" ] || v="$base-$(git rev-parse --short=8 HEAD)"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Cache dependencies
+        uses: actions/cache@v4
+        with:
+          path: .el-build/${{ matrix.platform }}-${{ matrix.arch }}/deps
+          key: deps-${{ matrix.platform }}-${{ matrix.arch }}-${{ hashFiles('scripts/deps.sh', 'scripts/el-build.sh') }}
+
+      - name: JDK for the Spark JNI headers
+        if: matrix.platform == 'el7'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Build, test, package and check in a plain ${{ matrix.platform }} image
+        run: scripts/el-build.sh ${{ matrix.platform }} --version "${{ steps.ver.outputs.version }}" --out dist ${{ matrix.platform == 'el7' && '--spark' || '' }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: End-to-end tests against DuckDB with the packaged binary
+        run: |
+          python -m pip install --quiet duckdb pyarrow pyyaml
+          mkdir -p pkg && tar -C pkg -xzf dist/fastcmp-*.tar.gz
+          bin="$(echo pkg/fastcmp-*/bin/fastcmp)"
+          "$bin" version
+          python tests/e2e.py --bin "$bin"
+          python tests/e2e_delta.py --bin "$bin"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fastcmp-${{ matrix.platform }}-${{ matrix.arch }}
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.platform == 'el7'
+        with:
+          name: spark-native-${{ matrix.arch }}
+          path: dist/spark-native
+          if-no-files-found: error
+
+  spark:
+    # One jar with the x86_64 and aarch64 JNI libraries (built on el7, glibc 2.17),
+    # tested on Spark 3.5.
+    needs: package
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: spark-native-*
+          path: spark-native
+          merge-multiple: true
+      - name: Build the jar
+        run: |
+          python -m pip install --quiet pyspark==3.5.2
+          export SPARK_JARS="$(python -c 'import os, pyspark; print(os.path.join(os.path.dirname(pyspark.__file__), "jars"))')"
+          NATIVE_DIR=spark-native OUT=spark-out spark/build.sh
+          unzip -l spark-out/nkdiff-spark.jar | grep libnkdiff_spark.so
+      - name: Test against Spark SQL
+        run: |
+          python spark/tests/test_spark.py spark-out/nkdiff-spark.jar
+          python spark/tests/test_spark_delta.py spark-out/nkdiff-spark.jar
+      - name: Name the jar
+        run: |
+          base="$(sed -n 's/^project(fast_compare VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)"
+          v="${{ inputs.version }}"
+          [ -n "$v" ] || v="$base-$(git rev-parse --short=8 HEAD)"
+          mkdir -p jar && cp spark-out/nkdiff-spark.jar "jar/nkdiff-spark-$v.jar"
+          (cd jar && sha256sum "nkdiff-spark-$v.jar" > "nkdiff-spark-$v.jar.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nkdiff-spark-jar
+          path: jar/*
+          if-no-files-found: error
