@@ -12,9 +12,10 @@ out="${OUT:-$here/build}"
 JAVA_HOME="${JAVA_HOME:-$(dirname "$(dirname "$(readlink -f "$(command -v javac)")")")}"
 case "$(uname -m)" in aarch64|arm64) arch=linux-aarch64 ;; *) arch=linux-x86_64 ;; esac
 mkdir -p "$out/classes/native/$arch"
+"${CC:-gcc}" -O3 -fPIC -c "$root/third_party/lz4/lz4.c" -o "$out/lz4.o"
 "${CXX:-g++}" -std=c++17 -O3 -fPIC -shared -DNDEBUG \
-  -I"$root/include" -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
-  "$root"/src/*.cpp "$here/jni/nkdiff_jni.cpp" \
+  -I"$root/include" -I"$root/third_party/lz4" -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" \
+  "$root"/src/*.cpp "$here/jni/nkdiff_jni.cpp" "$out/lz4.o" \
   -static-libstdc++ -static-libgcc -Wl,--no-undefined -pthread \
   -o "$out/libnkdiff_spark.so"
 cp "$out/libnkdiff_spark.so" "$out/classes/native/$arch/"

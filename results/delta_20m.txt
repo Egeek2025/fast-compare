@@ -1,0 +1,33 @@
+fastcmp delta / analyze and Spark NkDelta: timings (2026-12-19)
+Machine: 4 cores (Xeon 2.1 GHz), 15 GB RAM, local disk; page cache dropped before every fastcmp run
+and before each Spark script. Spark 3.5.2 (pyspark wheel), Java 17, local[4], driver 8 GB, 64 shuffle
+partitions. fastcmp built with -DNKDIFF_NATIVE=ON, Arrow 26.0.1 from the pyarrow wheel.
+Data: bench/gen_snapshots.py (seeded), Parquet zstd. Key = id; --exclude etl_time,plat_dt
+(etl_time differs on every right row). Counts match the generator's expected.json, per column too.
+
+A. 20M rows x 40 value columns (+id, etl_time, plat_dt); left 3.5 GB, right 3.6 GB
+   right: 2% deleted, 2% inserted, 39.2% updated (1-3 columns each)
+   result: 400,000 I, 7,834,255 U, 399,821 D, 11,765,924 unchanged
+
+   run                                        wall     peak RSS  notes
+   fastcmp delta --key id (write delta)       58.4 s   2.5 GB    read+hash+spill 33.2 s, match+write 25.0 s; spill 23.5 GB; delta 1.5 GB (estimate in report: 1.59e9 B)
+   fastcmp analyze --key id (report only)     43.8 s   2.4 GB
+   fastcmp delta, no key, exclude etl/plat    64.4 s   2.5 GB    8,234,255 I + 8,234,076 D; delta 2.9 GB
+   fastcmp diff (multiset, for reference)     53.1 s   2.4 GB    same row counts as the no-key delta
+   Spark NkDelta.delta -> Parquet             134.9 s
+   Spark SQL FULL OUTER JOIN -> Parquet       256.1 s            changed columns via concat_ws(when(not <=>))
+   Spark NkDelta.analyze                      101.4 s            same counts
+   Row-level check (exceptAll on all output columns): NkDelta vs SQL 0 rows differ, NkDelta vs fastcmp 0.
+
+B. 5M rows x 140 value columns; left 3.1 GB, right 3.2 GB
+   result: 100,000 I, 1,958,839 U, 100,135 D, 2,941,026 unchanged
+
+   run                                        wall     peak RSS  notes
+   fastcmp delta --key id                     55.1 s   5.5 GB    read+hash+spill 36.6 s, match+write 18.3 s; spill 19.4 GB; delta 1.3 GB
+   fastcmp analyze --key id                   43.4 s   5.4 GB
+   Spark NkDelta.delta -> Parquet             184.2 s
+   Spark SQL FULL OUTER JOIN -> Parquet       156.6 s
+   Row-level check: NkDelta vs SQL 0, NkDelta vs fastcmp 0, SQL vs fastcmp 0 rows differ.
+   Breakdown (separate runs): read + union + repartition by id + noop write 98.5 s;
+   NkDelta.analyze 121.5 s; NkDelta.delta + noop write 125.1 s. So on 140 columns the shuffle of wide
+   rows dominates, nkdiff's matching adds ~23 s and writing the 2.16M change rows ~60 s.

@@ -18,6 +18,7 @@
 #include <thread>
 
 #include "nkdiff/spill_diff.h"
+#include "outcol.h"
 
 namespace fastcmp {
 
@@ -71,45 +72,6 @@ void parallel_for(size_t n, int threads, Fn fn) {
   if (err) std::rethrow_exception(err);
 }
 
-// Column buffers decoded from the row encoding (physical types; strings as large_binary).
-struct OutColumn {
-  nkdiff::Type nk;
-  arrow::TypedBufferBuilder<bool> valid;
-  arrow::TypedBufferBuilder<int64_t> i64;
-  arrow::TypedBufferBuilder<int32_t> i32;
-  arrow::TypedBufferBuilder<double> f64;
-  arrow::TypedBufferBuilder<bool> b;
-  arrow::TypedBufferBuilder<int64_t> offs;
-  arrow::BufferBuilder data;
-  int64_t nulls = 0;
-};
-
-std::shared_ptr<arrow::Array> finish(OutColumn& c, int64_t n) {
-  std::shared_ptr<arrow::Buffer> vb;
-  ok(c.valid.Finish(&vb), "finish validity");
-  std::shared_ptr<arrow::Buffer> validity = c.nulls ? vb : nullptr;
-  std::shared_ptr<arrow::Buffer> values, offsets, data;
-  switch (c.nk) {
-    case nkdiff::Type::Int64:
-      ok(c.i64.Finish(&values), "finish");
-      return arrow::MakeArray(arrow::ArrayData::Make(arrow::int64(), n, {validity, values}, c.nulls));
-    case nkdiff::Type::Int32:
-      ok(c.i32.Finish(&values), "finish");
-      return arrow::MakeArray(arrow::ArrayData::Make(arrow::int32(), n, {validity, values}, c.nulls));
-    case nkdiff::Type::Float64:
-      ok(c.f64.Finish(&values), "finish");
-      return arrow::MakeArray(arrow::ArrayData::Make(arrow::float64(), n, {validity, values}, c.nulls));
-    case nkdiff::Type::Bool:
-      ok(c.b.Finish(&values), "finish");
-      return arrow::MakeArray(arrow::ArrayData::Make(arrow::boolean(), n, {validity, values}, c.nulls));
-    case nkdiff::Type::String:
-      ok(c.offs.Finish(&offsets), "finish");
-      ok(c.data.Finish(&data), "finish");
-      return arrow::MakeArray(arrow::ArrayData::Make(arrow::large_binary(), n, {validity, offsets, data}, c.nulls));
-  }
-  return nullptr;
-}
-
 // "_side" column: the strings "left"/"right" built straight into buffers.
 std::shared_ptr<arrow::Array> side_array(arrow::TypedBufferBuilder<bool>& bits, int64_t n) {
   arrow::TypedBufferBuilder<int32_t> offs;
@@ -126,24 +88,6 @@ std::shared_ptr<arrow::Array> side_array(arrow::TypedBufferBuilder<bool>& bits, 
   ok(offs.Finish(&ob), "finish");
   ok(data.Finish(&db), "finish");
   return arrow::MakeArray(arrow::ArrayData::Make(arrow::utf8(), n, {nullptr, ob, db}, 0));
-}
-
-std::shared_ptr<arrow::Array> phys_to_canon(const ColumnPlan& c, const std::shared_ptr<arrow::Array>& a) {
-  std::shared_ptr<arrow::Array> x = a;
-  if (c.nk == nkdiff::Type::String) {
-    // large_binary -> large_utf8 (same layout) when the column is text-like.
-    if (c.canon->id() != arrow::Type::BINARY) x = ok(x->View(arrow::large_utf8()), "view large_utf8");
-  }
-  return to_canonical(c, x);
-}
-
-parquet::Compression::type codec_of(const std::string& s) {
-  if (s == "zstd") return parquet::Compression::ZSTD;
-  if (s == "snappy") return parquet::Compression::SNAPPY;
-  if (s == "gzip") return parquet::Compression::GZIP;
-  if (s == "lz4") return parquet::Compression::LZ4;
-  if (s == "none" || s == "uncompressed") return parquet::Compression::UNCOMPRESSED;
-  throw std::invalid_argument("unknown compression: " + s);
 }
 
 // Decodes one partition's differing rows into Arrow buffers and writes them as
@@ -163,28 +107,7 @@ class ParquetPartitionSink : public nkdiff::DiffSink {
 
     // Samples up to kSample rows of `batch` (rows arrive in hash order, so the head of
     // any partition is an unbiased sample) and builds the writer properties.
-    void decide(const arrow::RecordBatch& batch) {
-      constexpr int64_t kSample = 65536;
-      std::set<std::string> off(cfg->dictionary_off.begin(), cfg->dictionary_off.end());
-      const std::set<std::string> on(cfg->dictionary_on.begin(), cfg->dictionary_on.end());
-      if (cfg->dictionary_auto) {
-        const int64_t n = std::min<int64_t>(batch.num_rows(), kSample);
-        for (const auto& c : plan->cols) {
-          if (on.count(c.name) || off.count(c.name) || c.nk == nkdiff::Type::Bool) continue;
-          auto col = batch.GetColumnByName(c.name)->Slice(0, n);
-          const int64_t values = col->length() - col->null_count();
-          if (values < 1000) continue;  // too few to judge; keep the default
-          auto d = ok(arrow::compute::CallFunction("count_distinct", {col}), "count_distinct");
-          const int64_t distinct = std::static_pointer_cast<arrow::Int64Scalar>(d.scalar())->value;
-          if (distinct * 2 > values) off.insert(c.name);
-        }
-      }
-      parquet::WriterProperties::Builder b;
-      b.compression(codec_of(cfg->compression))->max_row_group_length(1 << 20);
-      for (const auto& name : off) b.disable_dictionary(name);
-      props = b.build();
-      dictionary_off.assign(off.begin(), off.end());
-    }
+    void decide(const arrow::RecordBatch& batch) { props = writer_props(*cfg, *plan, batch, &dictionary_off); }
   };
   ParquetPartitionSink(Shared& sh, int partition) : sh_(sh), partition_(partition) {}
 
@@ -271,7 +194,7 @@ class ParquetPartitionSink : public nkdiff::DiffSink {
     std::shared_ptr<arrow::Buffer> cbuf;
     ok(count_.Finish(&cbuf), "finish");
     arrays.push_back(arrow::MakeArray(arrow::ArrayData::Make(arrow::int64(), n_, {nullptr, cbuf}, 0)));
-    for (size_t c = 0; c < oc_.size(); ++c) arrays.push_back(phys_to_canon(plan.cols[c], fastcmp::finish(oc_[c], n_)));
+    for (size_t c = 0; c < oc_.size(); ++c) arrays.push_back(phys_to_canon(plan.cols[c], finish_column(oc_[c], n_)));
     oc_.clear();
     auto batch = arrow::RecordBatch::Make(plan.out_schema, n_, arrays);
     std::call_once(sh_.decided, [&] { sh_.decide(*batch); });

@@ -14,11 +14,15 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <functional>
 #include <random>
+#include <sstream>
 
 #include "align.h"
 #include "config.h"
+#include "delta.h"
 #include "engine.h"
+#include "nkdiff/report.h"
 #include "source.h"
 #include "storage.h"
 
@@ -101,6 +105,11 @@ struct Cli {
   int threads = -1, partitions = -1;
   bool overwrite = false, case_insensitive = false, by_position = false, trim = false, empty_null = false;
   bool no_csv_text = false, no_disk_check = false;
+  // delta / analyze
+  std::string key, exclude, on_duplicate, group_by, table;
+  bool delete_values = false;
+  int ckpt1 = -1, ckpt2 = -1, years = -1;
+  double max_read = -1;
 };
 
 void add_common(CLI::App* c, Cli& o) {
@@ -168,6 +177,19 @@ void apply(const Cli& o, Config& cfg) {
     throw std::invalid_argument("spill compression must be none or lz4");
   if (o.overwrite) cfg.overwrite = true;
   if (o.no_disk_check) cfg.check_disk = false;
+  if (!o.key.empty()) cfg.key = fastcmp::split_list(o.key);
+  if (!o.exclude.empty()) {
+    auto v = fastcmp::split_list(o.exclude);
+    cfg.exclude.insert(cfg.exclude.end(), v.begin(), v.end());
+  }
+  if (!o.on_duplicate.empty()) cfg.on_duplicate = o.on_duplicate;
+  if (!o.group_by.empty()) cfg.group_by = o.group_by;
+  if (!o.table.empty()) cfg.table = o.table;
+  if (o.delete_values) cfg.delete_values = true;
+  if (o.ckpt1 > 0) cfg.checkpoint_days_year1 = o.ckpt1;
+  if (o.ckpt2 > 0) cfg.checkpoint_days_later = o.ckpt2;
+  if (o.years > 0) cfg.retention_years = o.years;
+  if (o.max_read > 0) cfg.max_read_full = o.max_read;
   if (!cfg.csv_as_strings && cfg.left.format == "csv" && cfg.right.format == "csv")
     throw std::invalid_argument("typed comparison of two CSV sides needs a schema, not supported yet");
 }
@@ -287,6 +309,266 @@ int cmd_diff(const Config& cfg) {
   }
 }
 
+// Output directory handling shared by delta and analyze, same contract as cmd_diff:
+// staged and renamed into place on local disk and HDFS; on S3 written in place with
+// _SUCCESS last. body(out, stage, spill) writes everything under `stage`.
+void with_output(const Config& cfg, const std::function<void(const fastcmp::Location&, const std::string&, const fs::path&)>& body) {
+  const fastcmp::Location out = fastcmp::resolve(cfg.out, cfg.storage);
+  bool out_non_empty = false;
+  const auto out_kind = kind(out, out.path, &out_non_empty);
+  if (out_kind == arrow::fs::FileType::File) throw std::invalid_argument("output " + out.uri() + " is a file");
+  const bool out_exists = out_kind == arrow::fs::FileType::Directory;
+  if (out_non_empty && !cfg.overwrite)
+    throw std::invalid_argument("output " + out.uri() + " exists and is not empty (use --overwrite)");
+  const std::string id = run_id();
+  const bool staged = out.atomic_rename();
+  const std::string stage = staged ? out.path + ".tmp-" + id : out.path;
+  fs::path spill;
+  if (!cfg.spill_dir.empty()) spill = fs::path(cfg.spill_dir) / ("fastcmp-" + id);
+  else if (out.local()) spill = fs::path(stage) / "_spill";
+  else spill = fs::temp_directory_path() / ("fastcmp-" + id);
+  bool wrote = false;
+  try {
+    if (!staged && out_non_empty) {
+      bool marker = false;
+      if (kind(out, out.path + "/_SUCCESS", &marker) == arrow::fs::FileType::File)
+        ok(out.fs->DeleteFile(out.path + "/_SUCCESS"), "delete old " + out.uri() + "/_SUCCESS");
+      ok(out.fs->DeleteDirContents(out.path), "delete old " + out.uri());
+    }
+    wrote = true;
+    ok(out.fs->CreateDir(stage), "create " + out.uri(stage));
+    fs::create_directories(spill);
+    body(out, stage, spill);
+    fs::remove_all(spill);
+    write_text(out, stage + "/_SUCCESS", "");
+    if (staged) {
+      std::string old;
+      if (out_exists) {
+        old = out.path + ".old-" + id;
+        ok(out.fs->Move(out.path, old), "move old " + out.uri() + " aside");
+      }
+      ok(out.fs->Move(stage, out.path), "rename " + out.uri(stage) + " to " + out.uri());
+      if (!old.empty()) ok(out.fs->DeleteDir(old), "delete " + out.uri(old));
+    }
+  } catch (...) {
+    std::error_code ec;
+    fs::remove_all(spill, ec);
+    if (wrote) (void)out.fs->DeleteDir(stage);
+    throw;
+  }
+}
+
+nlohmann::json options_json(const Config& cfg) {
+  return {{"key", cfg.key}, {"exclude", cfg.exclude}, {"ignore", cfg.ignore}, {"on_duplicate", cfg.on_duplicate},
+          {"delete_values", cfg.delete_values}, {"group_by", cfg.group_by}, {"case_insensitive", cfg.case_insensitive},
+          {"trim_strings", cfg.trim_strings}, {"empty_as_null", cfg.empty_as_null}, {"compression", cfg.compression},
+          {"spill_compression", cfg.spill_compression}, {"memory_limit", cfg.memory_limit}};
+}
+
+void print_counts(const fastcmp::DeltaResult& r) {
+  const auto& s = r.stats;
+  std::cout << "left " << s.rows_in[0] << " rows, right " << s.rows_in[1] << " rows: " << s.inserts << " inserted, "
+            << s.updates << " updated, " << s.deletes << " deleted, " << s.unchanged << " unchanged";
+  if (s.dup_keys[0] + s.dup_keys[1])
+    std::cout << "; duplicated " << (r.layout->identity_mode() ? "rows" : "keys") << ": left " << s.dup_keys[0]
+              << ", right " << s.dup_keys[1];
+  std::cout << "\n";
+}
+
+// fastcmp delta: writes the change rows (and the report) of one snapshot pair.
+int cmd_delta(const Config& cfg) {
+  if (cfg.out.empty()) throw std::invalid_argument("--out is required");
+  const auto started = iso_now();
+  const auto t0 = std::chrono::steady_clock::now();
+  auto left = fastcmp::Dataset::Open(cfg.left, cfg.storage, "left");
+  auto right = fastcmp::Dataset::Open(cfg.right, cfg.storage, "right");
+  auto plan = fastcmp::build_plan(cfg, *left, *right);
+  fastcmp::DeltaResult res;
+  std::string out_uri;
+  with_output(cfg, [&](const fastcmp::Location& out, const std::string& stage, const fs::path& spill) {
+    out_uri = out.uri();
+    ok(out.fs->CreateDir(stage + "/delta"), "create " + out.uri(stage + "/delta"));
+    const bool sep = cfg.on_duplicate == "separate";
+    if (sep) ok(out.fs->CreateDir(stage + "/duplicates"), "create " + out.uri(stage + "/duplicates"));
+    const auto data = out.at(stage + "/delta");
+    const auto dups = out.at(stage + "/duplicates");
+    res = fastcmp::run_delta(cfg, plan, *left, *right, spill.string(), &data, sep ? &dups : nullptr);
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    nlohmann::json summary = res.to_json();
+    summary["version"] = kVersion;
+    summary["started_at"] = started;
+    summary["finished_at"] = iso_now();
+    summary["seconds_total"] = secs;
+    summary["left"] = {{"uri", cfg.left.uri}, {"format", fastcmp::format_name(left->format())}, {"files", files_json(*left)}};
+    summary["right"] = {{"uri", cfg.right.uri}, {"format", fastcmp::format_name(right->format())}, {"files", files_json(*right)}};
+    summary["output"]["uri"] = out.uri();
+    summary["options"] = options_json(cfg);
+    summary["columns_skipped"] = plan.skipped;
+    write_json(out, stage + "/summary.json", summary);
+    write_json(out, stage + "/schema.json", plan.to_json());
+    const auto in = fastcmp::report_input(cfg, res, *left, *right, secs);
+    write_text(out, stage + "/report.json", nkdiff::report_json(in, res.stats));
+    write_text(out, stage + "/report.md", nkdiff::report_markdown(in, res.stats));
+  });
+  print_counts(res);
+  std::cout << "output: " << out_uri << "\n";
+  const auto& s = res.stats;
+  return s.inserts + s.updates + s.deletes + s.dup_separated_rows > 0 ? 1 : 0;
+}
+
+// One table of analyze: every pair, the stats merged over the pairs.
+struct TableResult {
+  std::string name;
+  Config cfg;
+  std::vector<nlohmann::json> pairs;
+  nkdiff::KeyedDiffStats merged;
+  std::shared_ptr<nkdiff::KeyedLayout> layout;
+  int group_column = -1;
+  std::string group_label;
+  uint64_t bytes[2] = {0, 0};
+  double seconds = 0;
+};
+
+nkdiff::ReportInput table_input(const TableResult& t) {
+  nkdiff::ReportInput in;
+  in.table = t.name;
+  in.left_label = t.pairs.size() == 1 ? t.pairs[0]["left"].get<std::string>() : std::to_string(t.pairs.size()) + " 对快照（合计）";
+  in.right_label = t.pairs.size() == 1 ? t.pairs[0]["right"].get<std::string>() : "";
+  in.layout = t.layout.get();
+  in.group_column = t.group_column;
+  in.group_label = t.group_label;
+  const uint64_t n = std::max<size_t>(t.pairs.size(), 1);
+  in.left_bytes = t.bytes[0] / n;
+  in.right_bytes = t.bytes[1] / n;
+  in.checkpoint_days_year1 = t.cfg.checkpoint_days_year1;
+  in.checkpoint_days_later = t.cfg.checkpoint_days_later;
+  in.max_read_full = t.cfg.max_read_full;
+  in.retention_years = t.cfg.retention_years;
+  in.excluded = t.cfg.exclude;
+  in.dropped = t.cfg.ignore;
+  in.seconds = t.seconds;
+  return in;
+}
+
+TableResult analyze_table(const Config& base, const std::string& name,
+                          const std::vector<std::pair<std::string, std::string>>& pairs, const fs::path& spill) {
+  TableResult t;
+  t.name = name;
+  t.cfg = base;
+  for (const auto& [l, r] : pairs) {
+    Config cfg = base;
+    cfg.left.uri = l;
+    cfg.right.uri = r;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto left = fastcmp::Dataset::Open(cfg.left, cfg.storage, "left");
+    auto right = fastcmp::Dataset::Open(cfg.right, cfg.storage, "right");
+    auto plan = fastcmp::build_plan(cfg, *left, *right);
+    const fs::path sp = spill / std::to_string(t.pairs.size());
+    fs::create_directories(sp);
+    auto res = fastcmp::run_delta(cfg, plan, *left, *right, sp.string(), nullptr, nullptr);
+    fs::remove_all(sp);
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::cerr << (name.empty() ? std::string("") : name + ": ") << r << ": ";
+    print_counts(res);
+    nlohmann::json pj = nlohmann::json::parse(nkdiff::report_json(fastcmp::report_input(cfg, res, *left, *right, secs), res.stats));
+    pj["left"] = l;
+    pj["right"] = r;
+    t.pairs.push_back(pj);
+    t.merged.merge(res.stats);
+    t.layout = res.layout;
+    t.group_column = res.group_column;
+    t.group_label = res.group_label;
+    t.bytes[0] += static_cast<uint64_t>(left->total_bytes());
+    t.bytes[1] += static_cast<uint64_t>(right->total_bytes());
+    t.seconds += secs;
+  }
+  return t;
+}
+
+// fastcmp analyze: the report only. One pair from --left/--right, or every table and
+// pair of a job file's `tables:` list; with several tables a ranked summary as well.
+int cmd_analyze(const Config& cfg, const std::string& config_path) {
+  std::vector<fastcmp::TableJob> jobs;
+  if (!config_path.empty()) jobs = fastcmp::load_tables(config_path, cfg);
+  if (jobs.empty()) {
+    if (cfg.left.uri.empty() || cfg.right.uri.empty()) throw std::invalid_argument("give --left and --right, or a job file with tables:");
+    fastcmp::TableJob j;
+    j.cfg = cfg;
+    j.pairs.emplace_back(cfg.left.uri, cfg.right.uri);
+    jobs.push_back(j);
+  }
+  auto run_all = [&](const fs::path& spill) {
+    std::vector<TableResult> out;
+    for (const auto& j : jobs) out.push_back(analyze_table(j.cfg, j.cfg.table, j.pairs, spill));
+    return out;
+  };
+  if (cfg.out.empty()) {  // print the report
+    const fs::path spill = fs::path(cfg.spill_dir.empty() ? fs::temp_directory_path() : fs::path(cfg.spill_dir)) / ("fastcmp-" + run_id());
+    fs::create_directories(spill);
+    std::vector<TableResult> res;
+    try {
+      res = run_all(spill);
+    } catch (...) {
+      std::error_code ec;
+      fs::remove_all(spill, ec);
+      throw;
+    }
+    fs::remove_all(spill);
+    for (const auto& t : res) std::cout << nkdiff::report_markdown(table_input(t), t.merged) << "\n";
+    return 0;
+  }
+  with_output(cfg, [&](const fastcmp::Location& out, const std::string& stage, const fs::path& spill) {
+    auto res = run_all(spill);
+    nlohmann::json all = nlohmann::json::array();
+    for (size_t i = 0; i < res.size(); ++i) {
+      const auto& t = res[i];
+      std::string dir = stage;
+      if (res.size() > 1) {
+        std::string safe = t.name.empty() ? "table" + std::to_string(i + 1) : t.name;
+        for (auto& c : safe)
+          if (c == '/' || c == '\\' || c == ' ') c = '_';
+        dir = stage + "/" + safe;
+        ok(out.fs->CreateDir(dir), "create " + out.uri(dir));
+      }
+      const auto in = table_input(t);
+      nlohmann::json tj = nlohmann::json::parse(nkdiff::report_json(in, t.merged));
+      tj["pairs"] = t.pairs;
+      write_json(out, dir + "/report.json", tj);
+      write_text(out, dir + "/report.md", nkdiff::report_markdown(in, t.merged));
+      all.push_back(tj);
+    }
+    if (res.size() > 1) {
+      std::sort(all.begin(), all.end(), [](const nlohmann::json& a, const nlohmann::json& b) {
+        const double sa = a["storage"]["saving"].is_number() ? a["storage"]["saving"].get<double>() : 0;
+        const double sb = b["storage"]["saving"].is_number() ? b["storage"]["saving"].get<double>() : 0;
+        const double fa = a["storage"]["full_bytes"].is_number() ? a["storage"]["full_bytes"].get<double>() : 0;
+        const double fb = b["storage"]["full_bytes"].is_number() ? b["storage"]["full_bytes"].get<double>() : 0;
+        return sa * fa > sb * fb;  // most bytes saved first
+      });
+      std::ostringstream md;
+      md << "# 多表汇总\n\n按每年能省的存储量排序（省的比例 × 全量大小）。\n\n"
+         << "| 表 | 方式 | 新全量行数 | 新增 | 修改 | 删除 | 变化占比 | 主键唯一 | 全量大小 | 10 年省 | 建议检查点间隔 |\n"
+         << "|---|---|---:|---:|---:|---:|---:|---|---:|---:|---:|\n";
+      for (const auto& t : all) {
+        auto pct = [](double f) { char b[32]; std::snprintf(b, sizeof b, "%.1f%%", f * 100); return std::string(b); };
+        const double fb = t["storage"]["full_bytes"].is_number() ? t["storage"]["full_bytes"].get<double>() : 0;
+        char size[32];
+        std::snprintf(size, sizeof size, "%.2f GB", fb / (1 << 30));
+        md << "| " << t["table"].get<std::string>() << " | " << (t["mode"] == "key" ? "主键" : "整行") << " | "
+           << t["rows"]["right"].get<uint64_t>() << " | " << t["inserts"].get<uint64_t>() << " | " << t["updates"].get<uint64_t>()
+           << " | " << t["deletes"].get<uint64_t>() << " | " << pct(t["rates"]["change"].get<double>()) << " | "
+           << (t["mode"] != "key" ? "—" : t["key_quality"]["unique"].get<bool>() ? "是" : "**否**") << " | " << size << " | "
+           << pct(t["storage"]["saving"].get<double>()) << " | " << t["storage"]["suggested_checkpoint_days"].get<int>()
+           << " 天 |\n";
+      }
+      write_text(out, stage + "/summary.md", md.str());
+      write_json(out, stage + "/summary.json", all);
+    }
+  });
+  std::cout << "output: " << fastcmp::resolve(cfg.out, cfg.storage).uri() << "\n";
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -309,6 +591,34 @@ int main(int argc, char** argv) {
                    "none | lz4 (default none): lz4 halves spill files, costs ~2 core-seconds per GB spilled");
   diff->add_flag("--overwrite", o.overwrite, "replace an existing output directory");
   diff->add_flag("--no-disk-check", o.no_disk_check, "skip the free-space check for spill files");
+  auto add_delta = [&](CLI::App* c) {
+    c->add_option("--key", o.key, "primary key columns, comma separated (default: none, rows are identified by all compared columns)");
+    c->add_option("--exclude", o.exclude, "columns or patterns not compared but kept in the output, e.g. etl_time,plat_*");
+    c->add_option("--on-duplicate", o.on_duplicate, "keys with several rows: fail | separate | multiset (default fail)");
+    c->add_option("--group-by", o.group_by, "report counts per value of a column, e.g. create_time:month");
+    c->add_option("--table", o.table, "table name shown in the report");
+    c->add_option("--checkpoint-days", o.ckpt1, "report: days between checkpoints in year 1 (default 7)");
+    c->add_option("--checkpoint-days-later", o.ckpt2, "report: days between checkpoints after year 1 (default 30)");
+    c->add_option("--retention-years", o.years, "report: years kept (default 10)");
+    c->add_option("--max-read", o.max_read, "report: most full snapshots one day's read may touch (default 4)");
+    c->add_option("-t,--threads", o.threads, "worker threads (default: all cores)");
+    c->add_option("--memory", o.memory, "memory budget, e.g. 8GB (sets the partition count)");
+    c->add_option("--partitions", o.partitions, "spill partitions, a power of two (default: automatic)");
+    c->add_option("--spill-dir", o.spill, "directory for temporary spill files");
+    c->add_option("--spill-compression", o.spill_compression, "none | lz4");
+    c->add_flag("--overwrite", o.overwrite, "replace an existing output directory");
+    c->add_flag("--no-disk-check", o.no_disk_check, "skip the free-space check for spill files");
+  };
+  auto* delta = app.add_subcommand("delta", "change rows between two snapshots: inserts, updates (with changed columns), deletes");
+  add_common(delta, o);
+  add_delta(delta);
+  delta->add_option("-o,--out", o.out, "output directory: delta/ (Parquet), report.md, report.json, summary.json");
+  delta->add_option("--compression", o.compression, "zstd | snappy | gzip | lz4 | none (default zstd)");
+  delta->add_flag("--delete-values", o.delete_values, "deletes keep the old row (default with a key: key-only tombstones)");
+  auto* analyze = app.add_subcommand("analyze", "analysis report: change rates, changed columns, key quality, storage estimate");
+  add_common(analyze, o);
+  add_delta(analyze);
+  analyze->add_option("-o,--out", o.out, "output directory for report.md / report.json (default: print the report)");
   auto* schema = app.add_subcommand("schema", "show how the two sides' columns are matched and compared");
   add_common(schema, o);
   app.add_subcommand("version", "print the version");
@@ -328,7 +638,10 @@ int main(int argc, char** argv) {
     if (!st.ok()) throw std::runtime_error("arrow compute: " + st.ToString());
     Config cfg;
     apply(o, cfg);
-    const int rc = app.got_subcommand("schema") ? cmd_schema(cfg) : cmd_diff(cfg);
+    const int rc = app.got_subcommand("schema")    ? cmd_schema(cfg)
+                   : app.got_subcommand("delta")   ? cmd_delta(cfg)
+                   : app.got_subcommand("analyze") ? cmd_analyze(cfg, o.config)
+                                                   : cmd_diff(cfg);
     fastcmp::finalize_storage();
     return rc;
   } catch (const std::exception& e) {

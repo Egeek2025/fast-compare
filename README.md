@@ -20,9 +20,11 @@ include/nkdiff/
   sink.h         阶段四接口：DiffSink + MemorySink / CsvSink / ColumnarSink / CountingSink
   diff.h         两遍流程 diff_tables()：先比桶指纹、只重读不一致的桶（差异少时用），以及只算指纹的 fingerprint_table()
   spill_diff.h   单遍流程 SpillDiff：只读一遍，按哈希分区落盘（或放内存），再逐分区精确抵消（差异多或数据只能读一遍时用）
+  keyed_diff.h   按行身份比对 KeyedDiff：按主键（或没有主键时按整行 / 整行减排除列）配对，输出新增、修改（含改了哪些列）、删除
+  report.h       KeyedDiff 统计的分析报告：JSON 和中文 Markdown，含变化率、各列变化、主键质量、存储估算
 src/             对应实现
-tests/           单元测试（26 个用例）、fastcmp 端到端测试 e2e.py，以及 S3/HDFS 上的端到端测试 e2e_remote.py
-docs/            S3/HDFS 接入方式的比较、Iceberg C++ 库的评估
+tests/           单元测试（26 + 8 个用例）、fastcmp 端到端测试 e2e.py / e2e_delta.py，以及 S3/HDFS 上的端到端测试 e2e_remote.py
+docs/            S3/HDFS 接入方式的比较、Iceberg C++ 库的评估、按行身份比对和分析报告（delta_and_report.md）
 bench/           生成数据的基准测试
 results/         本机跑出的基准结果原文
 spark/           Spark 集成：按行哈希 shuffle 后在每个分区里用 JNI 调 nkdiff，见 spark/README.md
@@ -165,6 +167,21 @@ fastcmp diff --left /data/a --right /data/b -o /data/diff_ab \
 - CSV 里不加引号的空字段和 `\N` 是 NULL，加引号的 `""` 是空串（Spark、pyarrow、DuckDB 写出的 CSV 都是这样）。Hive 文本表在 YAML 里设 `strings_can_be_null: false`，这时只有 `\N` 是 NULL。
 - 嵌套类型（list、struct、map）不比，记在 `summary.json` 的 `columns_skipped`。
 
+### 按主键比对和分析报告：fastcmp delta / analyze
+
+`fastcmp delta` 按主键（`--key`，可复合）比两天的快照，输出新增 I、修改 U（`_changed` 列出改了的列）、删除 D（默认只带主键的墓碑）；没有主键时按整行、或整行减去 `--exclude` 的列来认定同一行，结果是按份数的新增和删除。`--exclude` 的列不参与比较但照样输出，`--ignore` / `--exclude` 都支持 `plat_*` 这样的通配。主键重复时 `--on-duplicate fail | separate | multiset`。
+
+`fastcmp analyze` 只出报告（`report.md` 中文、`report.json`）：增删改的行数和比例、每列改动多少、只改一列的行、主键是否唯一、主键含 NULL、可选按列分组（如 `--group-by create_time:month`）、按“检查点 + 每日变更”估算 10 年省多少存储和建议的检查点间隔。用 YAML 的 `tables:` 可以一次评估多张表、每张表多对日期，并生成按可省存储排序的汇总。
+
+```
+fastcmp delta   --left hdfs:///ods.db/t/ds=2026-12-18 --right hdfs:///ods.db/t/ds=2026-12-19 \
+                --key id --exclude 'etl_time,plat_*' -o hdfs:///store.db/t_hist/ds=2026-12-19/part=C
+fastcmp analyze --left ... --right ... --key id --exclude 'etl_time,plat_*' --group-by create_time:month
+fastcmp analyze -c tables.yaml -o /reports/2026-12
+```
+
+删除的表示、没有主键时怎样用变更重建某一天、报告各项的含义、多表作业的写法、Spark 上的用法和速度，见 [docs/delta_and_report.md](docs/delta_and_report.md)。
+
 ### 读写 S3 和 HDFS
 
 `--left`、`--right`、`-o` 都可以写成本地路径、`s3://桶/前缀` 或 `hdfs://...`，可以混用（比如左边 HDFS、右边 S3、结果写本地）。读写都走 Arrow 的文件系统层，读 Parquet/ORC/CSV 和写结果的代码对三种存储完全相同；核心库 nkdiff 不依赖 Arrow，也不知道存储在哪。落盘文件总在本地：输出在本地时放在输出旁边，输出在 S3/HDFS 时放系统临时目录，`--spill-dir` 可以指定。
@@ -226,6 +243,12 @@ cmake --build build-arm64 && ctest --test-dir build-arm64      # ctest 自动经
 
 ```
 python tests/e2e.py --bin build/fastcmp
+```
+
+- `tests/e2e_delta.py`：`fastcmp delta` / `analyze` 的 8 个场景，用 DuckDB 核对：有主键时和按主键 `FULL OUTER JOIN`（NULL 主键也配对）逐行比，包括每行改了哪些列；没有主键（整行、整行减排除列）时和 `EXCEPT ALL` 比；每个场景都用旧快照加变更重建新快照，必须完全一致；还有删除带旧值、三种主键重复处理、按月分组、多表汇总和错误参数。`tests/test_keyed.cpp` 是核心库 KeyedDiff 的单元测试（随机数据对照参考实现、强制哈希碰撞、落盘和 LZ4）。
+
+```
+python tests/e2e_delta.py --bin build/fastcmp
 ```
 
 - `tests/e2e_remote.py`：S3 和 HDFS 上的 10 个场景，同样用 DuckDB 逐行核对：S3 上的 Parquet 对 Parquet、ORC 对 `.csv.gz`（地址取自 `AWS_ENDPOINT_URL`）、跳过 `_SUCCESS`/`.crc`/`_temporary`、覆盖和失败后不留残余、作业文件里写密钥会报错；HDFS 上的读写和原子覆盖、HDFS 对 S3 输出到本地、NameNode HA（配置两个 NameNode、第一个连不上，客户端自动切到第二个）、失败不留残余；不支持的地址。没配 S3 或 HDFS 时对应的场景跳过。

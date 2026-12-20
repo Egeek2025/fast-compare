@@ -20,6 +20,8 @@ add_library(nkdiff
   src/sink.cpp
   src/diff.cpp
   src/spill_diff.cpp
+  src/keyed_diff.cpp
+  src/report.cpp
   third_party/lz4/lz4.c)
 target_include_directories(nkdiff PUBLIC include PRIVATE third_party/lz4)
 set_source_files_properties(third_party/lz4/lz4.c PROPERTIES COMPILE_OPTIONS "-O3")
@@ -41,6 +43,10 @@ add_executable(nkdiff_tests tests/test_main.cpp)
 target_link_libraries(nkdiff_tests PRIVATE nkdiff)
 target_compile_options(nkdiff_tests PRIVATE -Wall -Wextra)
 add_test(NAME nkdiff_tests COMMAND nkdiff_tests)
+add_executable(nkdiff_keyed_tests tests/test_keyed.cpp)
+target_link_libraries(nkdiff_keyed_tests PRIVATE nkdiff)
+target_compile_options(nkdiff_keyed_tests PRIVATE -Wall -Wextra)
+add_test(NAME nkdiff_keyed_tests COMMAND nkdiff_keyed_tests)
 
 add_executable(nkdiff_bench bench/bench.cpp)
 target_link_libraries(nkdiff_bench PRIVATE nkdiff)
@@ -74,7 +80,7 @@ if(FASTCMP_BUILD_APP)
   find_package(yaml-cpp REQUIRED)
   find_package(CLI11 CONFIG REQUIRED)
   find_package(nlohmann_json CONFIG REQUIRED)
-  add_executable(fastcmp app/main.cpp app/config.cpp app/source.cpp app/align.cpp app/engine.cpp app/storage.cpp)
+  add_executable(fastcmp app/main.cpp app/config.cpp app/source.cpp app/align.cpp app/engine.cpp app/storage.cpp app/delta.cpp app/outcol.cpp)
   target_compile_options(fastcmp PRIVATE -Wall -Wextra -O2)
   target_link_libraries(fastcmp PRIVATE nkdiff fastcmp_arrow yaml-cpp::yaml-cpp CLI11::CLI11 nlohmann_json::nlohmann_json)
 endif()

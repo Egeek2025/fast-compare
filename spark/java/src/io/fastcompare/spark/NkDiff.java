@@ -106,31 +106,17 @@ public final class NkDiff {
             + a.dataType().simpleString() + ", right " + b.name() + " " + b.dataType().simpleString());
       }
       DataType t = a.dataType();
-      int k;
-      if (t instanceof LongType) k = K_LONG;
-      else if (t instanceof IntegerType) k = K_INT;
-      else if (t instanceof ShortType) k = K_SHORT;
-      else if (t instanceof ByteType) k = K_BYTE;
-      else if (t instanceof DoubleType) k = K_DOUBLE;
-      else if (t instanceof FloatType) k = K_FLOAT;
-      else if (t instanceof BooleanType) k = K_BOOL;
-      else if (t instanceof StringType) k = K_STRING;
-      else if (t instanceof BinaryType) k = K_BINARY;
-      else if (t instanceof DateType) k = K_DATE;
-      else if (t instanceof TimestampType || t instanceof TimestampNTZType) k = K_TS;
-      else if (t instanceof DecimalType && ((DecimalType) t).precision() <= 18) {
-        k = K_DEC;
-        prec[i] = ((DecimalType) t).precision();
-        scale[i] = ((DecimalType) t).scale();
-      } else {
+      int k = kindOf(t);
+      if (k < 0) {
         throw new IllegalArgumentException("column " + a.name() + ": type " + t.simpleString()
             + " is not supported (nested types and DECIMAL wider than 18 digits are not)");
       }
+      if (k == K_DEC) {
+        prec[i] = ((DecimalType) t).precision();
+        scale[i] = ((DecimalType) t).scale();
+      }
       kinds[i] = k;
-      types[i] = (k == K_LONG || k == K_TS || k == K_DEC) ? T_INT64
-          : (k == K_DOUBLE || k == K_FLOAT) ? T_FLOAT64
-          : (k == K_BOOL) ? T_BOOL
-          : (k == K_STRING || k == K_BINARY) ? T_STRING : T_INT32;
+      types[i] = typeOf(k);
       lc[i] = normalize(left.col(quote(a.name())), k).as("c" + i);
       rc[i] = normalize(right.col(quote(b.name())), k).as("c" + i);
       keys[i] = col("c" + i);
@@ -147,19 +133,44 @@ public final class NkDiff {
     return internalCreateDataFrame(left, out.rdd(), DataTypes.createStructType(outFields));
   }
 
+  /** How a Spark type is read and written, or -1 when it is not supported. */
+  static int kindOf(DataType t) {
+    if (t instanceof LongType) return K_LONG;
+    if (t instanceof IntegerType) return K_INT;
+    if (t instanceof ShortType) return K_SHORT;
+    if (t instanceof ByteType) return K_BYTE;
+    if (t instanceof DoubleType) return K_DOUBLE;
+    if (t instanceof FloatType) return K_FLOAT;
+    if (t instanceof BooleanType) return K_BOOL;
+    if (t instanceof StringType) return K_STRING;
+    if (t instanceof BinaryType) return K_BINARY;
+    if (t instanceof DateType) return K_DATE;
+    if (t instanceof TimestampType || t instanceof TimestampNTZType) return K_TS;
+    if (t instanceof DecimalType && ((DecimalType) t).precision() <= 18) return K_DEC;
+    return -1;
+  }
+
+  /** nkdiff::Type code of a kind. */
+  static int typeOf(int k) {
+    return (k == K_LONG || k == K_TS || k == K_DEC) ? T_INT64
+        : (k == K_DOUBLE || k == K_FLOAT) ? T_FLOAT64
+        : (k == K_BOOL) ? T_BOOL
+        : (k == K_STRING || k == K_BINARY) ? T_STRING : T_INT32;
+  }
+
   /** Equal values must shuffle to the same partition, so -0.0 and NaN payloads are made canonical first. */
-  private static Column normalize(Column c, int kind) {
+  static Column normalize(Column c, int kind) {
     if (kind != K_DOUBLE && kind != K_FLOAT) return c;
     Column d = c.cast("double");
     return when(isnan(d), lit(Double.NaN)).when(d.equalTo(lit(0.0)), lit(0.0)).otherwise(d);
   }
 
-  private static String quote(String name) {
+  static String quote(String name) {
     return "`" + name.replace("`", "``") + "`";
   }
 
   @SuppressWarnings("unchecked")
-  private static RDD<InternalRow> toRdd(Dataset<Row> ds) {
+  static RDD<InternalRow> toRdd(Dataset<Row> ds) {
     try {
       Object qe = ds.getClass().getMethod("queryExecution").invoke(ds);
       return (RDD<InternalRow>) qe.getClass().getMethod("toRdd").invoke(qe);
@@ -169,7 +180,7 @@ public final class NkDiff {
   }
 
   @SuppressWarnings("unchecked")
-  private static Dataset<Row> internalCreateDataFrame(Dataset<Row> any, RDD<InternalRow> rdd, StructType schema) {
+  static Dataset<Row> internalCreateDataFrame(Dataset<Row> any, RDD<InternalRow> rdd, StructType schema) {
     Object session = any.sparkSession();
     for (Method m : session.getClass().getMethods()) {
       if (m.getName().equals("internalCreateDataFrame") && m.getParameterCount() == 3) {
@@ -186,8 +197,6 @@ public final class NkDiff {
   /** Runs in one task: feeds its shuffle partition to nkdiff and returns the differing rows. */
   static final class PartitionDiff implements FlatMapFunction<Iterator<InternalRow>, InternalRow>, Serializable {
     private static final long serialVersionUID = 1L;
-    static final int BATCH_ROWS = 32768;
-    static final int MAX_STRING_BYTES = 16 << 20;
     final int[] kinds, types, prec, scale;
     final String spillDir;
     final int nativePartitions;
@@ -225,17 +234,17 @@ public final class NkDiff {
       TaskContext tc = TaskContext.get();
       if (tc != null) tc.addTaskCompletionListener((org.apache.spark.util.TaskCompletionListener) ctx -> cleanup.run());
       try {
-        Batch[] side = {new Batch(), new Batch()};
+        ColumnBatch[] side = {new ColumnBatch(kinds, types, prec, scale), new ColumnBatch(kinds, types, prec, scale)};
         int n = kinds.length;
         while (input.hasNext()) {
           InternalRow r = input.next();
           int s = r.getInt(n);
-          Batch b = side[s];
+          ColumnBatch b = side[s];
           b.append(r);
-          if (b.rows == BATCH_ROWS || b.maxData > MAX_STRING_BYTES) b.flush(h, s);
+          if (b.full()) b.flush((rows, v, val, off, dat) -> NkNative.add(h, s, rows, v, val, off, dat));
         }
-        side[0].flush(h, 0);
-        side[1].flush(h, 1);
+        side[0].flush((rows, v, val, off, dat) -> NkNative.add(h, 0, rows, v, val, off, dat));
+        side[1].flush((rows, v, val, off, dat) -> NkNative.add(h, 1, rows, v, val, off, dat));
         NkNative.finish(h, 4 << 20);
       } catch (Throwable e) {
         cleanup.run();
@@ -249,91 +258,6 @@ public final class NkDiff {
         s.sorted(Comparator.reverseOrder()).forEach(x -> x.toFile().delete());
       } catch (IOException ignored) {
         // best effort
-      }
-    }
-
-    /** One side's rows of the current batch, in nkdiff's columnar layout. */
-    final class Batch {
-      int rows = 0, maxData = 0;
-      final byte[][] validity = new byte[kinds.length][BATCH_ROWS];
-      final boolean[] hasNull = new boolean[kinds.length];
-      final Object[] values = new Object[kinds.length];
-      final long[][] offsets = new long[kinds.length][];
-      final byte[][] data = new byte[kinds.length][];
-      final int[] dataLen = new int[kinds.length];
-
-      Batch() {
-        for (int i = 0; i < kinds.length; i++) {
-          switch (types[i]) {
-            case T_INT64: values[i] = new long[BATCH_ROWS]; break;
-            case T_INT32: values[i] = new int[BATCH_ROWS]; break;
-            case T_FLOAT64: values[i] = new double[BATCH_ROWS]; break;
-            case T_BOOL: values[i] = new byte[BATCH_ROWS]; break;
-            default:
-              offsets[i] = new long[BATCH_ROWS + 1];
-              data[i] = new byte[1 << 16];
-          }
-        }
-      }
-
-      void append(InternalRow r) {
-        final int k = rows;
-        for (int i = 0; i < kinds.length; i++) {
-          if (r.isNullAt(i)) {
-            validity[i][k] = 0;
-            hasNull[i] = true;
-            if (offsets[i] != null) offsets[i][k + 1] = dataLen[i];
-            continue;
-          }
-          validity[i][k] = 1;
-          switch (kinds[i]) {
-            case K_LONG: case K_TS: ((long[]) values[i])[k] = r.getLong(i); break;
-            case K_DEC: ((long[]) values[i])[k] = r.getDecimal(i, prec[i], scale[i]).toUnscaledLong(); break;
-            case K_INT: case K_DATE: ((int[]) values[i])[k] = r.getInt(i); break;
-            case K_SHORT: ((int[]) values[i])[k] = r.getShort(i); break;
-            case K_BYTE: ((int[]) values[i])[k] = r.getByte(i); break;
-            case K_DOUBLE: case K_FLOAT: ((double[]) values[i])[k] = r.getDouble(i); break;
-            case K_BOOL: ((byte[]) values[i])[k] = (byte) (r.getBoolean(i) ? 1 : 0); break;
-            case K_STRING: {
-              UTF8String s = r.getUTF8String(i);
-              int len = s.numBytes();
-              ensure(i, len);
-              s.writeToMemory(data[i], Platform.BYTE_ARRAY_OFFSET + dataLen[i]);
-              dataLen[i] += len;
-              offsets[i][k + 1] = dataLen[i];
-              break;
-            }
-            default: {  // K_BINARY
-              byte[] bin = r.getBinary(i);
-              ensure(i, bin.length);
-              System.arraycopy(bin, 0, data[i], dataLen[i], bin.length);
-              dataLen[i] += bin.length;
-              offsets[i][k + 1] = dataLen[i];
-            }
-          }
-          if (offsets[i] != null && dataLen[i] > maxData) maxData = dataLen[i];
-        }
-        rows++;
-      }
-
-      private void ensure(int i, int extra) {
-        long need = (long) dataLen[i] + extra;
-        if (need > data[i].length) {
-          long cap = Math.max(need, (long) data[i].length * 2);
-          if (cap > Integer.MAX_VALUE - 16) throw new IllegalStateException("string data too large");
-          data[i] = java.util.Arrays.copyOf(data[i], (int) cap);
-        }
-      }
-
-      void flush(long h, int side) {
-        if (rows == 0) return;
-        Object[] v = new Object[kinds.length];
-        for (int i = 0; i < kinds.length; i++) v[i] = hasNull[i] ? validity[i] : null;
-        NkNative.add(h, side, rows, v, values, offsets, data);
-        rows = 0;
-        maxData = 0;
-        java.util.Arrays.fill(hasNull, false);
-        java.util.Arrays.fill(dataLen, 0);
       }
     }
 
@@ -372,35 +296,7 @@ public final class NkDiff {
         out[0] = buf.get() == 0 ? leftName : rightName;
         out[1] = buf.getLong();
         buf.getInt();  // encoded length; the columns below consume exactly that many bytes
-        for (int i = 0; i < n; i++) {
-          if (buf.get() == 0) continue;  // NULL
-          Object v;
-          switch (types[i]) {
-            case T_INT64: {
-              long x = buf.getLong();
-              v = kinds[i] == K_DEC ? Decimal.createUnsafe(x, prec[i], scale[i]) : (Object) x;
-              break;
-            }
-            case T_INT32: {
-              int x = buf.getInt();
-              v = kinds[i] == K_SHORT ? (Object) (short) x : kinds[i] == K_BYTE ? (Object) (byte) x : (Object) x;
-              break;
-            }
-            case T_FLOAT64: {
-              double x = buf.getDouble();
-              v = kinds[i] == K_FLOAT ? (Object) (float) x : (Object) x;
-              break;
-            }
-            case T_BOOL: v = buf.get() != 0; break;
-            default: {
-              int len = buf.getInt();
-              byte[] b = new byte[len];
-              buf.get(b);
-              v = kinds[i] == K_BINARY ? b : UTF8String.fromBytes(b);
-            }
-          }
-          out[i + 2] = v;
-        }
+        for (int i = 0; i < n; i++) out[i + 2] = ColumnBatch.readValue(buf, kinds[i], types[i], prec[i], scale[i]);
         return new GenericInternalRow(out);
       }
     }
