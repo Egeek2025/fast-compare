@@ -39,7 +39,7 @@ spark-submit --jars build/nkdiff-spark.jar ...
 ```
 
 - 需要 g++（C++17）、gcc（编 LZ4）和 JDK 17 以上的 javac（产出 Java 17 字节码）。
-- .so 会打进 jar 的 `native/linux-x86_64/` 或 `native/linux-aarch64/`，执行器按自己的架构加载，所以只发 jar 即可。x86 和 ARM 各编一次，把两个 `native/` 目录合进同一个 jar，混合集群也能用一个 jar。
+- .so 会打进 jar 的 `native/linux-x86_64/` 或 `native/linux-aarch64/`，执行器按自己的架构加载，所以只发 jar 即可。x86 和 ARM 各编一次，把两个 `native/` 目录合进同一个 jar，混合集群也能用一个 jar：每种架构上 `NATIVE_ONLY=1 ./build.sh` 只编 .so，再用 `NATIVE_DIR=<合并后的 native 目录> ./build.sh` 打包（见 [../docs/build.md](../docs/build.md)）。Release 里的 `nkdiff-spark-<版本>.jar` 就是这样做的，两个 .so 都在 CentOS 7（glibc 2.17）上编译，按 Spark 3.5 编译和测试。
 - .so 静态链接了 libstdc++，只依赖 glibc：在集群里最老的系统上编译即可。
 - 也可以用 `--files libnkdiff_spark.so` 或系统属性 `-Dnkdiff.lib=/abs/path` 指定。
 - 按 Spark 大版本分别编译：3.5.5 和 4.3.0 各编了一次，各自测试通过；没有测过一个 jar 跨版本使用。

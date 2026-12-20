@@ -207,35 +207,19 @@ fastcmp diff --left hdfs://ns1/warehouse/orders/dt=2026-12-18 --right /data/expo
 
 本机实测（单机回环，数据在页缓存，原文见 `results/remote_storage.txt`）：2000 万行对 2000 万行，输入输出在同一种存储上，本地 8.8～10.6 秒，S3 11.4～12.5 秒，HDFS 13.7～14.8 秒（含约 0.7 秒的 JVM 启动），结果完全一致。为什么 HDFS 选 Arrow 自带的 JNI 客户端而不是 libhdfs3、S3 有没有别的选择，见 `docs/storage_and_iceberg.md`。
 
-### 构建
+### 下载和构建
 
-需要 C++20 编译器（GCC 11+ 或 Clang 14+）、Arrow C++（含 Parquet、compute、ORC；要读写 S3 和 HDFS 时需打开 `ARROW_S3`、`ARROW_HDFS`，Apache 官方的 apt/yum 包和 pyarrow 轮子都已打开，Arrow 20 以后 S3 是单独的 `libarrow_s3`，CMake 会自动链接）、yaml-cpp、CLI11、nlohmann-json。Arrow 没有 S3 或 HDFS 时照样能编，用到对应地址时报错。
+[Releases](https://github.com/Egeek2025/fast-compare/releases) 里有 el7、el8、el9 的 x86_64 和 aarch64 可执行包，自带 Arrow 库，解压即可运行 `bin/fastcmp`；还有同时带两种架构 JNI 库的 Spark jar。
 
-```
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release        # 用系统安装的 Arrow
-cmake --build build -j
-```
-
-开发时也可以直接用 pyarrow 轮子里带的 Arrow 库：`-DARROW_INCLUDE_DIR=<pyarrow>/include -DARROW_LIB_DIR=<pyarrow>`。
-
-#### x86-64 和 ARM64 通用构建
-
-- 默认构建不按本机 CPU 编译（`NKDIFF_NATIVE` 默认关闭），程序可以拷到同架构的任何 Linux 机器上运行。
-- x86-64 上哈希循环在运行时选指令集：同一个程序里有 AVX-512、AVX2 和基础三份，启动时按 CPU 选一份。所以通用构建不慢：2000 万行实测 10.6 秒，按本机 CPU 编译是 10.8 秒；单线程哈希 2240 万到 2440 万行每秒，本机编译 1810 万到 2030 万行每秒（同一台机器两次测量）。
-- ARM64 的基础指令集里已有 NEON，用一份代码即可。
-- 哈希和行编码只用整数运算，要求小端字节序（x86-64 和 ARM64 都是），编译时会检查。单元测试 `golden_hashes_are_stable_across_platforms` 固定了一组输入的哈希值，x86-64（GCC、Clang、AVX-512）和 ARM64 上都必须算出同样的数。
-
-默认只构建和测试 x86-64；ARM64 在发布前或需要时再按下面的方法交叉编译，并用 qemu 跑测试：
+自己构建需要 C++20 编译器（GCC 10+ 或 Clang 14+）、CMake 3.16+、Arrow C++（含 Parquet、compute、ORC；要读写 S3 和 HDFS 时需打开 `ARROW_S3`、`ARROW_HDFS`）、yaml-cpp、CLI11、nlohmann-json。最快的办法：
 
 ```
-sudo apt install g++-14-aarch64-linux-gnu qemu-user
-cmake -S . -B build-arm64 -DCMAKE_TOOLCHAIN_FILE=cmake/aarch64-linux-gnu.cmake \
-  -DCMAKE_FIND_ROOT_PATH=<ARM64 版 yaml-cpp、CLI11、nlohmann-json 的安装目录> \
-  -DARROW_INCLUDE_DIR=<ARM64 pyarrow>/include -DARROW_LIB_DIR=<ARM64 pyarrow>
-cmake --build build-arm64 && ctest --test-dir build-arm64      # ctest 自动经 qemu 运行
+scripts/deps.sh --prefix ~/fc-deps      # Arrow 取自 pyarrow wheel，其余从固定版本编译
+scripts/build.sh --deps ~/fc-deps       # 编译、单元测试、冒烟测试
+scripts/el-build.sh el8                 # 或者：在容器里构建、测试并打出 el8 发布包
 ```
 
-只编核心库时加 `-DFASTCMP_BUILD_APP=OFF`，就不需要 Arrow 和其他依赖。
+已装好 Arrow 等依赖时直接 `cmake -S . -B build && cmake --build build -j`。只编核心库加 `-DFASTCMP_BUILD_APP=OFF`，不需要任何依赖。各发行版的依赖、ARM64、可移植构建、Spark JNI、CI 和发布流程见 [docs/build.md](docs/build.md)。
 
 ### 测试
 

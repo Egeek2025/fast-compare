@@ -16,7 +16,13 @@ static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "nkdiff assumes a littl
 // bit-identical (integer math only; checked by the golden test). Other targets
 // (aarch64 has NEON in its baseline) and NKDIFF_NATIVE builds use one copy.
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(NKDIFF_NO_DISPATCH) && !defined(__AVX2__)
+#if defined(__clang__) || __GNUC__ >= 11
 #define NKDIFF_HASH_CLONES __attribute__((target_clones("arch=x86-64-v4", "arch=x86-64-v3", "default")))
+#else
+// GCC 10 (el7's devtoolset-10) has no x86-64-vN levels; pick by ISA feature instead,
+// which the resolver checks the same way on Intel and AMD.
+#define NKDIFF_HASH_CLONES __attribute__((target_clones("avx512f", "avx2", "default")))
+#endif
 #else
 #define NKDIFF_HASH_CLONES
 #endif

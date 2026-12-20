@@ -5,3 +5,5 @@ build-*/
 *.so
 /out/
 __pycache__/
+.el-build/
+/dist/
