@@ -26,6 +26,7 @@ build_native() {
     -o "$1/libnkdiff_spark.so"
 }
 mkdir -p "$out"
+out="$(cd "$out" && pwd)"  # the jar step runs from inside $out/classes
 if [[ "${NATIVE_ONLY:-0}" == 1 ]]; then
   build_native "$out/native/$arch"
   echo "built $out/native/$arch/libnkdiff_spark.so"
