@@ -18,16 +18,16 @@
 
 ## 下载、校验、解压
 
-以 0.1.0、el8、x86_64 为例：
+以 0.2.0、el8、x86_64 为例：
 
 ```bash
-V=0.1.0; P=el8-x86_64
+V=0.2.0; P=el8-x86_64
 curl -LO https://github.com/Egeek2025/fast-compare/releases/download/v$V/fastcmp-$V-$P.tar.gz
 curl -LO https://github.com/Egeek2025/fast-compare/releases/download/v$V/SHA256SUMS
-sha256sum -c SHA256SUMS --ignore-missing          # 应显示 fastcmp-0.1.0-el8-x86_64.tar.gz: OK
+sha256sum -c SHA256SUMS --ignore-missing          # 应显示 fastcmp-0.2.0-el8-x86_64.tar.gz: OK
 
 sudo tar -xzf fastcmp-$V-$P.tar.gz -C /opt
-/opt/fastcmp-$V-$P/bin/fastcmp version            # fastcmp 0.1.0 (Arrow 26.0.1)
+/opt/fastcmp-$V-$P/bin/fastcmp version            # fastcmp 0.2.0 (Arrow 26.0.1)
 sudo ln -s /opt/fastcmp-$V-$P/bin/fastcmp /usr/local/bin/fastcmp   # 可选
 ```
 
@@ -36,7 +36,7 @@ sudo ln -s /opt/fastcmp-$V-$P/bin/fastcmp /usr/local/bin/fastcmp   # 可选
 包的内容：
 
 ```
-fastcmp-0.1.0-el8-x86_64/
+fastcmp-0.2.0-el8-x86_64/
   bin/fastcmp            # RPATH = $ORIGIN/../lib，找自带的库
   lib/                   # Arrow、Parquet 等库
   README.md  BUILD.md  example.yaml
@@ -55,8 +55,8 @@ fastcmp-0.1.0-el8-x86_64/
 ## Spark jar
 
 ```bash
-spark-submit --jars nkdiff-spark-0.1.0.jar ...
-# 或在 spark-defaults.conf 里：spark.jars  /path/nkdiff-spark-0.1.0.jar
+spark-submit --jars nkdiff-spark-0.2.0.jar ...
+# 或在 spark-defaults.conf 里：spark.jars  /path/nkdiff-spark-0.2.0.jar
 ```
 
 - jar 里同时带 x86_64 和 aarch64 的 JNI 库，每个执行器按自己的架构加载，混合集群也只发这一个 jar。

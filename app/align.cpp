@@ -270,6 +270,16 @@ Plan build_plan(const Config& cfg, const Dataset& left, const Dataset& right) {
     c.type[0] = a.type;
     c.type[1] = b.type;
     unify(c, csv, plan.csv_strings);
+    c.out = c.canon;
+    if (!plan.csv_strings) {
+      std::shared_ptr<arrow::DataType> t[2] = {value_type(c.type[0]), value_type(c.type[1])};
+      if (csv[0]) t[0] = t[1];
+      if (csv[1]) t[1] = t[0];
+      if (t[0]->id() == arrow::Type::NA) t[0] = t[1];
+      if (t[1]->id() == arrow::Type::NA) t[1] = t[0];
+      if (t[0]->Equals(*t[1]) && t[0]->id() != arrow::Type::NA && arrow::compute::CanCast(*c.canon, *t[0]))
+        c.out = t[0];
+    }
     plan.cols.push_back(std::move(c));
   }
   if (plan.cols.empty()) throw std::invalid_argument("no columns left to compare");
@@ -278,7 +288,7 @@ Plan build_plan(const Config& cfg, const Dataset& left, const Dataset& right) {
   for (auto& c : plan.cols) {
     plan.nk_schema.types.push_back(c.nk);
     plan.nk_schema.names.push_back(c.name);
-    fields.push_back(arrow::field(c.name, c.canon, true));
+    fields.push_back(arrow::field(c.name, c.out, true));
   }
   plan.out_schema = arrow::schema(fields);
   return plan;
@@ -308,6 +318,7 @@ nlohmann::json Plan::to_json() const {
                             {"left", {{"column", c.src[0]}, {"type", c.type[0]->ToString()}}},
                             {"right", {{"column", c.src[1]}, {"type", c.type[1]->ToString()}}},
                             {"compared_as", c.canon->ToString()},
+                            {"written_as", c.out->ToString()},
                             {"rule", c.rule}});
   }
   j["skipped"] = skipped;
@@ -434,6 +445,14 @@ std::shared_ptr<arrow::Array> to_canonical(const ColumnPlan& c, const std::share
     default:
       return cast(phys, c.canon, c.name);
   }
+}
+
+std::shared_ptr<arrow::Array> to_output(const ColumnPlan& col, const std::shared_ptr<arrow::Array>& canon) {
+  if (col.out->Equals(*canon->type())) return canon;
+  auto r = arrow::compute::Cast(*canon, col.out, arrow::compute::CastOptions::Safe());
+  if (!r.ok())
+    throw std::runtime_error("column '" + col.name + "': cast to " + col.out->ToString() + ": " + r.status().ToString());
+  return *r;
 }
 
 }  // namespace fastcmp

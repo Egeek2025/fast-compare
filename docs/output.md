@@ -13,21 +13,21 @@
 
 ```
 <输出>/
-  diff/part-00000.parquet ...   差异行
+  diff/part-00000.parquet ...   差异行（--format orc 时是 .orc）
   summary.json                  行数、差异行数、耗时、输入文件清单、选项
-  schema.json                   每列的配对和比较类型
+  schema.json                   每列的配对、比较类型和写出类型
   _SUCCESS                      空文件，写完的标记
 ```
 
-### 差异行（diff/*.parquet）
+### 差异行（diff/*.parquet 或 *.orc）
 
-每个落盘分区写一个文件 `part-NNNNN.parquet`（编号是分区号，没有差异的分区不写文件，所以编号可能不连续）。两边一致时 `diff/` 是空目录。
+每个落盘分区写一个文件 `part-NNNNN.parquet`（或 `.orc`）（编号是分区号，没有差异的分区不写文件，所以编号可能不连续）。两边一致时 `diff/` 是空目录。
 
 | 列 | 类型 | 说明 |
 |---|---|---|
 | `_side` | string，非空 | `left`：左边多出的行；`right`：右边多出的行 |
 | `_count` | int64，非空 | 这一行在这一边多出的份数 |
-| 比较的各列 | 比较类型（见[比对规则](rules.md#类型怎样统一)） | 列名是配对后的名字，顺序是比较的顺序 |
+| 比较的各列 | 和源表相同；两边类型不同时是比较类型（见[命令行参考：输出格式](cli.md#fastcmp-diff)） | 列名是配对后的名字，顺序是比较的顺序 |
 
 同一个不同的行在一边只出现一次，份数在 `_count` 里。要展开成重复行可以用 `explode(sequence(1, _count))`。
 
@@ -35,7 +35,7 @@
 
 ```json
 {
-  "version": "0.1.0",
+  "version": "0.2.0",
   "run_id": "3f2a9c1b07",
   "started_at": "2026-12-20T02:00:00Z",
   "finished_at": "2026-12-20T02:01:02Z",
@@ -55,7 +55,7 @@
   "left":  {"uri": "/data/a", "format": "parquet", "files": [{"path": "/data/a/part-0.parquet", "bytes": 123, "mtime": 1766000000}]},
   "right": {"uri": "/data/b", "format": "parquet", "files": ["..."]},
   "options": {"compare": [], "ignore": ["etl_time"], "case_insensitive": false, "match_by": "name",
-              "trim_strings": false, "empty_as_null": false, "compression": "zstd",
+              "trim_strings": false, "empty_as_null": false, "format": "parquet", "compression": "zstd", "compat": "none",
               "spill_compression": "none", "dictionary_auto": true, "memory_limit": 4294967296},
   "columns_skipped": []
 }
@@ -81,13 +81,13 @@
 
 ### schema.json
 
-和 `fastcmp schema` 打印的内容相同（不含 `left` / `right` 的文件数）：`columns` 里每列的 `name`、两边原来的 `column` 和 `type`、`compared_as`、`rule`，以及 `skipped`、`csv_compared_as_text`。见[命令行参考：schema](cli.md#fastcmp-schema)。
+和 `fastcmp schema` 打印的内容相同（不含 `left` / `right` 的文件数）：`columns` 里每列的 `name`、两边原来的 `column` 和 `type`、`compared_as`、`written_as`（写进输出文件的类型）、`rule`，以及 `skipped`、`csv_compared_as_text`。见[命令行参考：schema](cli.md#fastcmp-schema)。
 
 ## delta 的输出
 
 ```
 <输出>/
-  delta/part-00000.parquet ...   变更行
+  delta/part-00000.parquet ...   变更行（--format orc 时是 .orc）
   duplicates/part-00000.parquet  只在 --on-duplicate separate 时（没有重复主键时是空目录）
   report.md   report.json        分析报告
   summary.json  schema.json  _SUCCESS
@@ -100,7 +100,7 @@
 | `_op` | string，非空 | `I` 新增、`U` 修改、`D` 删除 |
 | `_count` | int64，非空 | 份数。有主键时总是 1；没有主键时是新增或删除了几份 |
 | `_changed` | string，可空 | U 行改了哪些列，列名逗号分隔；I、D 行为 NULL |
-| 表的各列 | 比较类型 | 包括 `exclude` 的列，不包括 `ignore` 的列 |
+| 表的各列 | 和源表相同，规则同 diff | 包括 `exclude` 的列，不包括 `ignore` 的列 |
 
 - **I**：新的一边的整行。
 - **U**：新值的整行，加上 `_changed`。没有主键时没有 U。
@@ -190,3 +190,9 @@ spark.read.parquet("hdfs:///audit/orders_diff/ds=2026-12-19/diff").groupBy("_sid
 ```
 
 建表时 LOCATION 指向 `diff/`（或 `delta/`）子目录，不要指向输出目录本身，免得把 `summary.json` 等文件也当数据读。
+
+ORC 输出（`--format orc`）建表时写 `STORED AS ORC`，列和类型以 `schema.json` 的 `written_as` 为准。
+
+**Hive 3.x**：比对时加 `--compat hive3`，否则 Hive 3.1 读 zstd 的 Parquet 会报 `Can not read value at 0 in block -1`，读 ORC 会报 `Unknown compression` 或 `Type 10 has an unknown kind`。兼容模式下时间戳列在 Hive 里建成 `TIMESTAMP`，显示的就是源数据里的时间（带时区的源列显示 UTC 时间），和集群时区无关。
+
+文件的格式细节：都由 Arrow C++ 写出。Parquet 格式版本 2.6，时间戳默认是 INT64（源列的单位，秒级写成毫秒），`--compat hive3` 时是 INT96；文件里还存了 Arrow 的 schema，pyarrow、Spark 等 Arrow 读取方读回来是源表的类型（包括时区名）。ORC 文件版本 0.12，时间戳是纳秒。

@@ -103,11 +103,26 @@ class ParquetPartitionSink : public nkdiff::DiffSink {
     // Writer settings, decided once by the first file to be written (see decide()).
     std::once_flag decided;
     std::shared_ptr<parquet::WriterProperties> props;
+    std::shared_ptr<parquet::ArrowWriterProperties> arrow_props;
+    std::shared_ptr<arrow::Schema> schema;  // out_schema, plus footer metadata for compat modes
     std::vector<std::string> dictionary_off;
 
     // Samples up to kSample rows of `batch` (rows arrive in hash order, so the head of
     // any partition is an unbiased sample) and builds the writer properties.
-    void decide(const arrow::RecordBatch& batch) { props = writer_props(*cfg, *plan, batch, &dictionary_off); }
+    void decide(const arrow::RecordBatch& batch) {
+      if (cfg->out_format == "parquet") props = writer_props(*cfg, *plan, batch, &dictionary_off);
+      parquet::ArrowWriterProperties::Builder ab;
+      ab.store_schema();  // Arrow readers get back the source types exactly (time zone names, large strings)
+      schema = plan->out_schema;
+      if (cfg->compat == "hive3") {
+        // Hive 3 reads timestamps only as INT96, and converts INT96 from the writer's
+        // zone to its own unless the footer names the zone: the values are stored as
+        // UTC wall-clock (naive timestamps) or UTC instants, so say UTC.
+        ab.enable_deprecated_int96_timestamps();
+        schema = schema->WithMetadata(arrow::key_value_metadata({"writer.time.zone"}, {"UTC"}));
+      }
+      arrow_props = ab.build();
+    }
   };
   ParquetPartitionSink(Shared& sh, int partition) : sh_(sh), partition_(partition) {}
 
@@ -194,17 +209,21 @@ class ParquetPartitionSink : public nkdiff::DiffSink {
     std::shared_ptr<arrow::Buffer> cbuf;
     ok(count_.Finish(&cbuf), "finish");
     arrays.push_back(arrow::MakeArray(arrow::ArrayData::Make(arrow::int64(), n_, {nullptr, cbuf}, 0)));
-    for (size_t c = 0; c < oc_.size(); ++c) arrays.push_back(phys_to_canon(plan.cols[c], finish_column(oc_[c], n_)));
+    for (size_t c = 0; c < oc_.size(); ++c) arrays.push_back(to_output(plan.cols[c], phys_to_canon(plan.cols[c], finish_column(oc_[c], n_))));
     oc_.clear();
     auto batch = arrow::RecordBatch::Make(plan.out_schema, n_, arrays);
     std::call_once(sh_.decided, [&] { sh_.decide(*batch); });
     char name[64];
-    std::snprintf(name, sizeof name, "/part-%05d.parquet", partition_);
+    std::snprintf(name, sizeof name, "/part-%05d%s", partition_, output_ext(*sh_.cfg));
     const std::string path = sh_.data_dir.path + name;
     const std::string shown = sh_.data_dir.uri(path);
     auto file = ok(sh_.data_dir.fs->OpenOutputStream(path), "create " + shown);
-    auto table = ok(arrow::Table::FromRecordBatches({batch}), "table");
-    ok(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), file, 1 << 20, sh_.props), "write " + shown);
+    auto table = ok(arrow::Table::FromRecordBatches(sh_.schema, {batch}), "table");
+    try {
+      write_output_file(*sh_.cfg, file, table, sh_.props, sh_.arrow_props);
+    } catch (const std::exception& e) {
+      throw std::runtime_error(std::string(e.what()) + ": " + shown);
+    }
     const uint64_t bytes = static_cast<uint64_t>(ok(file->Tell(), "tell " + shown));
     ok(file->Close(), "close " + shown);  // on S3 this completes the upload
     std::lock_guard<std::mutex> g(sh_.mu);
@@ -291,7 +310,7 @@ RunResult run_diff(const Config& cfg, const Plan& plan, const Dataset& left, con
   ParquetPartitionSink::Shared shared;
   shared.plan = &plan;
   shared.cfg = &cfg;
-  codec_of(cfg.compression);  // reject an unknown codec before any work
+  check_output(cfg);  // reject an unknown format or codec before any work
   for (const auto* list : {&cfg.dictionary_off, &cfg.dictionary_on})
     for (const auto& name : *list) {
       bool found = false;

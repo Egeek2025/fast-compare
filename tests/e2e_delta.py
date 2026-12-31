@@ -436,6 +436,36 @@ def bad_options_exit_2():
         check("message", msg in p.stderr, p.stderr)
 
 
+@case
+def hive3_compat_output():
+    """delta --compat hive3: snappy, INT96 timestamps, footer writer.time.zone=UTC; same rows as the default."""
+    lt, rt = snapshots(13, n=400)
+    root = d("hive3")
+    write(lt, f"{root}/l")
+    write(rt, f"{root}/r")
+    run(["delta", "--left", f"{root}/l", "--right", f"{root}/r", "-o", f"{root}/hive", "--key", "id",
+         "--compat", "hive3", "--delete-values"], 1)
+    run(["delta", "--left", f"{root}/l", "--right", f"{root}/r", "-o", f"{root}/plain2", "--key", "id",
+         "--delete-values"], 1)
+    files = sorted(os.listdir(f"{root}/hive/delta"))
+    check("files", len(files) > 0)
+    for f in files:
+        pf = pq.ParquetFile(f"{root}/hive/delta/{f}")
+        md = pf.metadata
+        check("codec", all(md.row_group(0).column(i).compression == "SNAPPY" for i in range(md.num_columns)), f)
+        check("int96", pf.schema.column(pf.schema.names.index("ts")).physical_type == "INT96", f)
+        check("tz", (md.metadata or {}).get(b"writer.time.zone") == b"UTC", f)
+    def rows(sub):
+        p = f"{root}/{sub}/delta"
+        t = pa.concat_tables([pq.read_table(os.path.join(p, f), coerce_int96_timestamp_unit="us")
+                              for f in sorted(os.listdir(p))])
+        t = t.replace_schema_metadata(None)
+        return Counter(tuple(norm(v) for v in r.values()) for r in t.to_pylist())
+    check("same rows", rows("hive") == rows("plain2"))
+    s = json.load(open(f"{root}/hive/summary.json"))
+    check("summary", s["options"]["compat"] == "hive3" and s["options"]["compression"] == "snappy", str(s["options"]))
+
+
 def main():
     global BIN, ROOT
     ap = argparse.ArgumentParser()

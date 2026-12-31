@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(fast_compare VERSION 0.1.0 LANGUAGES C CXX)
+project(fast_compare VERSION 0.2.0 LANGUAGES C CXX)
 # Release builds pass -DFASTCMP_VERSION=<tag without the v>; the default is the project version.
 set(FASTCMP_VERSION "${PROJECT_VERSION}" CACHE STRING "version string printed by fastcmp version")
 

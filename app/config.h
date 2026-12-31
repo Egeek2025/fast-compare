@@ -57,7 +57,12 @@ struct Config {
 
   // output
   std::string out;
-  std::string compression = "zstd";
+  std::string out_format = "parquet";          // parquet | orc
+  std::string compression;                     // empty: zstd, or snappy with compat hive3
+  // Output compatibility. "hive3": files that Hive 3.x (parquet-mr 1.10) reads: snappy
+  // by default (Hadoop builds often lack native zstd), timestamps as INT96 and the
+  // footer key writer.time.zone=UTC so Hive shows the stored wall-clock time.
+  std::string compat = "none";
   // Parquet dictionary encoding of output columns. With dictionary_auto, the first
   // file written samples its rows and turns dictionary encoding off for columns where
   // more than half the sampled values are distinct; all files then use that choice.

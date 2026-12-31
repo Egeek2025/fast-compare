@@ -33,7 +33,7 @@ namespace fs = std::filesystem;
 using fastcmp::Config;
 
 #ifndef FASTCMP_VERSION
-#define FASTCMP_VERSION "0.1.0"
+#define FASTCMP_VERSION "0.2.0"
 #endif
 static const char* kVersion = FASTCMP_VERSION;
 
@@ -104,7 +104,7 @@ arrow::fs::FileType kind(const fastcmp::Location& loc, const std::string& path, 
 struct Cli {
   std::string config;
   std::string left, left_format, right, right_format, out;
-  std::string compare, ignore, rename, memory, spill, compression, spill_compression, dict_off, dict_on;
+  std::string compare, ignore, rename, memory, spill, compression, spill_compression, dict_off, dict_on, compat, out_format;
   bool no_auto_dict = false;
   std::string left_delim, right_delim;
   std::string s3_endpoint, s3_region, hdfs_user;
@@ -175,6 +175,14 @@ void apply(const Cli& o, Config& cfg) {
   if (!o.memory.empty()) cfg.memory_limit = fastcmp::parse_size(o.memory);
   if (!o.spill.empty()) cfg.spill_dir = o.spill;
   if (!o.compression.empty()) cfg.compression = o.compression;
+  if (!o.compat.empty()) cfg.compat = o.compat;
+  if (!o.out_format.empty()) cfg.out_format = o.out_format;
+  if (cfg.compat != "none" && cfg.compat != "hive3") throw std::invalid_argument("compat must be none or hive3");
+  if (cfg.compression.empty()) cfg.compression = cfg.compat == "hive3" ? "snappy" : "zstd";
+  if (cfg.compat == "hive3" && cfg.compression != "snappy" && cfg.compression != "gzip" && cfg.compression != "zlib" &&
+      cfg.compression != "none")
+    std::cerr << "warning: Hive 3 often cannot read " << cfg.compression
+              << " (Hadoop usually has no native zstd, Hive 3 ORC has no zstd); snappy, gzip or none are safe\n";
   if (!o.spill_compression.empty()) cfg.spill_compression = o.spill_compression;
   if (!o.dict_off.empty()) cfg.dictionary_off = fastcmp::split_list(o.dict_off);
   if (!o.dict_on.empty()) cfg.dictionary_on = fastcmp::split_list(o.dict_on);
@@ -284,7 +292,7 @@ int cmd_diff(const Config& cfg) {
     summary["output"]["uri"] = out.uri();
     summary["options"] = {{"compare", cfg.compare}, {"ignore", cfg.ignore}, {"case_insensitive", cfg.case_insensitive},
                           {"match_by", cfg.match_by}, {"trim_strings", cfg.trim_strings},
-                          {"empty_as_null", cfg.empty_as_null}, {"compression", cfg.compression}, {"spill_compression", cfg.spill_compression}, {"dictionary_auto", cfg.dictionary_auto},
+                          {"empty_as_null", cfg.empty_as_null}, {"format", cfg.out_format}, {"compression", cfg.compression}, {"compat", cfg.compat}, {"spill_compression", cfg.spill_compression}, {"dictionary_auto", cfg.dictionary_auto},
                           {"memory_limit", cfg.memory_limit}};
     summary["columns_skipped"] = plan.skipped;
     write_json(out, stage + "/summary.json", summary);
@@ -367,8 +375,8 @@ void with_output(const Config& cfg, const std::function<void(const fastcmp::Loca
 nlohmann::json options_json(const Config& cfg) {
   return {{"key", cfg.key}, {"exclude", cfg.exclude}, {"ignore", cfg.ignore}, {"on_duplicate", cfg.on_duplicate},
           {"delete_values", cfg.delete_values}, {"group_by", cfg.group_by}, {"case_insensitive", cfg.case_insensitive},
-          {"trim_strings", cfg.trim_strings}, {"empty_as_null", cfg.empty_as_null}, {"compression", cfg.compression},
-          {"spill_compression", cfg.spill_compression}, {"memory_limit", cfg.memory_limit}};
+          {"trim_strings", cfg.trim_strings}, {"empty_as_null", cfg.empty_as_null}, {"format", cfg.out_format}, {"compression", cfg.compression},
+          {"compat", cfg.compat}, {"spill_compression", cfg.spill_compression}, {"memory_limit", cfg.memory_limit}};
 }
 
 void print_counts(const fastcmp::DeltaResult& r) {
@@ -588,7 +596,10 @@ int main(int argc, char** argv) {
   diff->add_option("--memory", o.memory, "memory budget, e.g. 8GB (sets the partition count)");
   diff->add_option("--partitions", o.partitions, "spill partitions, a power of two (default: automatic)");
   diff->add_option("--spill-dir", o.spill, "directory for temporary spill files (default: next to the output)");
-  diff->add_option("--compression", o.compression, "zstd | snappy | gzip | lz4 | none (default zstd)");
+  diff->add_option("--compression", o.compression, "zstd | snappy | gzip | lz4 | none (default zstd; snappy with --compat hive3)");
+  diff->add_option("--format", o.out_format, "output file format: parquet | orc (default parquet)");
+  diff->add_option("--compat", o.compat,
+                   "none | hive3: write files that Hive 3.x reads (snappy; Parquet: INT96 timestamps, writer.time.zone=UTC)");
   diff->add_option("--dictionary-off", o.dict_off, "output columns written without dictionary encoding, comma separated");
   diff->add_option("--dictionary-on", o.dict_on, "output columns that always keep dictionary encoding, comma separated");
   diff->add_flag("--no-auto-dictionary", o.no_auto_dict,
@@ -619,7 +630,9 @@ int main(int argc, char** argv) {
   add_common(delta, o);
   add_delta(delta);
   delta->add_option("-o,--out", o.out, "output directory: delta/ (Parquet), report.md, report.json, summary.json");
-  delta->add_option("--compression", o.compression, "zstd | snappy | gzip | lz4 | none (default zstd)");
+  delta->add_option("--compression", o.compression, "zstd | snappy | gzip | lz4 | none (default zstd; snappy with --compat hive3)");
+  delta->add_option("--format", o.out_format, "output file format: parquet | orc (default parquet)");
+  delta->add_option("--compat", o.compat, "none | hive3 (default none): hive3 writes files that Hive 3.x can read");
   delta->add_flag("--delete-values", o.delete_values, "deletes keep the old row (default with a key: key-only tombstones)");
   auto* analyze = app.add_subcommand("analyze", "analysis report: change rates, changed columns, key quality, storage estimate");
   add_common(analyze, o);

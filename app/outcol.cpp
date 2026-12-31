@@ -1,6 +1,8 @@
 #include "outcol.h"
 
+#include <arrow/adapters/orc/adapter.h>
 #include <arrow/compute/api.h>
+#include <parquet/arrow/writer.h>
 
 #include <algorithm>
 #include <cstring>
@@ -98,7 +100,7 @@ std::shared_ptr<arrow::Array> phys_to_canon(const ColumnPlan& c, const std::shar
 parquet::Compression::type codec_of(const std::string& s) {
   if (s == "zstd") return parquet::Compression::ZSTD;
   if (s == "snappy") return parquet::Compression::SNAPPY;
-  if (s == "gzip") return parquet::Compression::GZIP;
+  if (s == "gzip" || s == "zlib") return parquet::Compression::GZIP;
   if (s == "lz4") return parquet::Compression::LZ4;
   if (s == "none" || s == "uncompressed") return parquet::Compression::UNCOMPRESSED;
   throw std::invalid_argument("unknown compression: " + s);
@@ -130,6 +132,66 @@ std::shared_ptr<parquet::WriterProperties> writer_props(const Config& cfg, const
   for (const auto& name : off) b.disable_dictionary(name);
   if (dict_off) dict_off->assign(off.begin(), off.end());
   return b.build();
+}
+
+void check_output(const Config& cfg) {
+  if (cfg.out_format != "parquet" && cfg.out_format != "orc")
+    throw std::invalid_argument("output format must be parquet or orc: " + cfg.out_format);
+  codec_of(cfg.compression);
+}
+
+const char* output_ext(const Config& cfg) { return cfg.out_format == "orc" ? ".orc" : ".parquet"; }
+
+void write_output_file(const Config& cfg, const std::shared_ptr<arrow::io::OutputStream>& out,
+                       const std::shared_ptr<arrow::Table>& table,
+                       const std::shared_ptr<parquet::WriterProperties>& props,
+                       const std::shared_ptr<parquet::ArrowWriterProperties>& arrow_props) {
+  if (cfg.out_format != "orc") {
+    ok(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), out, 1 << 20, props, arrow_props), "write parquet");
+    return;
+  }
+  std::shared_ptr<arrow::Table> t = table;
+  for (int i = 0; i < t->num_columns(); ++i) {
+    const auto& f = t->schema()->field(i);
+    const auto& ty = f->type();
+    std::shared_ptr<arrow::DataType> to;  // ORC has no such type: the nearest one it has
+    switch (ty->id()) {
+      case arrow::Type::TIME32: case arrow::Type::TIME64: to = arrow::utf8(); break;  // "08:30:00.250"
+      case arrow::Type::DURATION: to = arrow::int64(); break;
+      case arrow::Type::UINT8: to = arrow::int16(); break;
+      case arrow::Type::UINT16: to = arrow::int32(); break;
+      case arrow::Type::UINT32: to = arrow::int64(); break;
+      case arrow::Type::UINT64: to = arrow::decimal128(20, 0); break;
+      case arrow::Type::TIMESTAMP: {
+        const auto& ts = static_cast<const arrow::TimestampType&>(*ty);
+        // Hive 3's ORC reader has no timestamp with local time zone: same int64 values, UTC wall clock.
+        if (cfg.compat == "hive3" && !ts.timezone().empty()) to = arrow::timestamp(ts.unit());
+        break;
+      }
+      default: break;
+    }
+    if (!to) continue;
+    std::vector<std::shared_ptr<arrow::Array>> chunks;
+    for (const auto& c : t->column(i)->chunks()) {
+      if (ty->id() == arrow::Type::TIMESTAMP || ty->id() == arrow::Type::DURATION)
+        chunks.push_back(ok(c->View(to), "view"));
+      else
+        chunks.push_back(ok(arrow::compute::Cast(*c, to, arrow::compute::CastOptions::Safe()), "cast for orc"));
+    }
+    t = ok(t->SetColumn(i, f->WithType(to), std::make_shared<arrow::ChunkedArray>(chunks, to)), "set column");
+  }
+  namespace orc = arrow::adapters::orc;
+  orc::WriteOptions o;
+  switch (codec_of(cfg.compression)) {
+    case parquet::Compression::ZSTD: o.compression = arrow::Compression::ZSTD; break;
+    case parquet::Compression::SNAPPY: o.compression = arrow::Compression::SNAPPY; break;
+    case parquet::Compression::GZIP: o.compression = arrow::Compression::GZIP; break;  // ORC's ZLIB
+    case parquet::Compression::LZ4: o.compression = arrow::Compression::LZ4_FRAME; break;
+    default: o.compression = arrow::Compression::UNCOMPRESSED; break;
+  }
+  auto w = ok(orc::ORCFileWriter::Open(out.get(), o), "open orc writer");
+  ok(w->Write(*t), "write orc");
+  ok(w->Close(), "close orc writer");
 }
 
 }  // namespace fastcmp

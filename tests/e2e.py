@@ -66,15 +66,19 @@ def run(args, expect_exit=None):
     return p
 
 
-def read_output(out):
+def read_output(out, naive_as_utc=()):
+    """Rows of out/diff (Parquet or ORC files). naive_as_utc: columns whose plain timestamps hold UTC wall clock."""
     files = sorted(os.path.join(out, "diff", f) for f in os.listdir(os.path.join(out, "diff")))
     left, right = Counter(), Counter()
     schema = None
     for f in files:
-        t = pq.read_table(f)
+        t = paorc.read_table(f) if f.endswith(".orc") else pq.read_table(f)
         schema = t.schema
         cols = t.column_names[2:]
         for r in t.to_pylist():
+            if naive_as_utc:
+                r = {k: v.replace(tzinfo=dt.timezone.utc) if k in naive_as_utc and isinstance(v, dt.datetime)
+                     and v.tzinfo is None else v for k, v in r.items()}
             key = tuple(norm(r[c]) for c in cols)
             (left if r["_side"] == "left" else right)[key] += r["_count"]
     return left, right, schema
@@ -94,8 +98,8 @@ def check(name, cond, msg=""):
         raise AssertionError(f"{name}: {msg}")
 
 
-def compare_with_oracle(out, exp_l, exp_r):
-    got_l, got_r = read_output(out)[:2]
+def compare_with_oracle(out, exp_l, exp_r, naive_as_utc=()):
+    got_l, got_r = read_output(out, naive_as_utc)[:2]
     if got_l != exp_l or got_r != exp_r:
         def show(a, b):
             extra = list((a - b).items())[:5]
@@ -530,6 +534,125 @@ def output_dictionary_choice():
     exp = oracle("SELECT uid, grp, txt FROM l", "SELECT uid, grp, txt FROM r", {"l": left, "r": right})
     for o in ("auto", "manual", "noauto"):
         compare_with_oracle(f"{root}/{o}", *exp)
+
+
+@case
+def hive3_compat_output():
+    """--compat hive3: snappy, INT96 timestamps, footer writer.time.zone=UTC; values unchanged."""
+    n = 3000
+    base = dt.datetime(2024, 1, 1, 1, 2, 3, 456000)
+    left = pa.table({"id": pa.array(range(n), pa.int64()),
+                     "ts": pa.array([base + dt.timedelta(seconds=i) for i in range(n)], pa.timestamp("us")),
+                     "amt": pa.array([decimal.Decimal(i) / 100 for i in range(n)], pa.decimal128(10, 2))})
+    right = left.set_column(0, "id", pa.array([i if i % 3 else i + n for i in range(n)], pa.int64()))
+    root = d("hive3")
+    write_parquet(left, f"{root}/l")
+    write_parquet(right, f"{root}/r")
+    run(["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", f"{root}/out", "--compat", "hive3"], expect_exit=1)
+    for f in os.listdir(f"{root}/out/diff"):
+        pf = pq.ParquetFile(f"{root}/out/diff/{f}")
+        md = pf.metadata
+        check("codec", all(md.row_group(0).column(i).compression == "SNAPPY" for i in range(md.num_columns)), f)
+        check("int96", pf.schema.column(pf.schema.names.index("ts")).physical_type == "INT96", f)
+        check("tz", (md.metadata or {}).get(b"writer.time.zone") == b"UTC", f)
+    s = json.load(open(f"{root}/out/summary.json"))
+    check("summary", s["options"]["compat"] == "hive3" and s["options"]["compression"] == "snappy", str(s["options"]))
+    exp = oracle("SELECT id, ts, amt FROM l", "SELECT id, ts, amt FROM r", {"l": left, "r": right})
+    compare_with_oracle(f"{root}/out", *exp)
+    run(["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", f"{root}/bad", "--compat", "hive2"], expect_exit=2)
+
+
+@case
+def orc_output():
+    """--format orc: same rows as the oracle; codec; --compat hive3 writes zoned timestamps as plain UTC."""
+    n = 2000
+    base = dt.datetime(2024, 3, 9, 22, 30, 0, 123456)
+    def table(shift):
+        ids = [i if i % 5 or not shift else i + n for i in range(n)]
+        return pa.table({
+            "id": pa.array(ids, pa.int64()),
+            "q": pa.array([None if i % 17 == 0 else i % 300 for i in range(n)], pa.int32()),
+            "amt": pa.array([decimal.Decimal(i) / 100 for i in range(n)], pa.decimal128(12, 2)),
+            "x": pa.array([float("nan") if i % 31 == 0 else i / 7 for i in range(n)], pa.float64()),
+            "s": pa.array([None if i % 13 == 0 else ("" if i % 11 == 0 else f"文本{i % 97}") for i in range(n)], pa.string()),
+            "b": pa.array([bytes([i % 256, 0]) for i in range(n)], pa.binary()),
+            "ts": pa.array([base + dt.timedelta(hours=i) for i in range(n)], pa.timestamp("us")),
+            "tsz": pa.array([None if i % 19 == 0 else (base + dt.timedelta(minutes=i)).replace(tzinfo=dt.timezone.utc)
+                             for i in range(n)], pa.timestamp("us", tz="UTC")),
+            "day": pa.array([dt.date(2024, 1, 1) + dt.timedelta(days=i % 400) for i in range(n)], pa.date32()),
+            "ok": pa.array([None if i % 23 == 0 else i % 2 == 0 for i in range(n)], pa.bool_()),
+        })
+    left, right = table(False), table(True)
+    root = d("orc_out")
+    write_parquet(left, f"{root}/l", parts=2)
+    write_parquet(right, f"{root}/r", parts=3)
+    cols = ", ".join(left.column_names)
+    exp = oracle(f"SELECT {cols} FROM l", f"SELECT {cols} FROM r", {"l": left, "r": right})
+    for name, extra, codec, hive in [("plain", [], "ZSTD", False), ("zlib", ["--compression", "zlib"], "ZLIB", False),
+                                     ("hive", ["--compat", "hive3"], "SNAPPY", True)]:
+        out = f"{root}/{name}"
+        run(["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", out, "--format", "orc", "-t", "3"] + extra,
+            expect_exit=1)
+        files = os.listdir(f"{out}/diff")
+        check("ext", files and all(f.endswith(".orc") for f in files), str(files))
+        for f in files:
+            o = paorc.ORCFile(f"{out}/diff/{f}")
+            check("codec", o.compression == codec, f"{name} {f} {o.compression}")
+            tz = o.schema.field("tsz").type.tz
+            check("tsz type", (tz is None) == hive, f"{name} {o.schema.field('tsz').type}")
+        s = compare_with_oracle(out, *exp, naive_as_utc={"tsz"} if hive else ())
+        check("summary", s["options"]["format"] == "orc", str(s["options"]))
+    run(["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", f"{root}/bad", "--format", "avro"], expect_exit=2)
+
+
+@case
+def output_keeps_source_types():
+    """Columns with the same type on both sides are written in that type; differing ones in the compared type."""
+    n = 1500
+    base = dt.datetime(2024, 6, 1, 8, 0, 0, 250000, tzinfo=dt.timezone.utc)
+    def table(edit, wide_qty):
+        return pa.table({
+            "k": pa.array([i if i % 7 or not edit else i + n for i in range(n)], pa.int16()),
+            "qty": pa.array([i % 100 for i in range(n)], pa.int64() if wide_qty else pa.int32()),
+            "f": pa.array([i / 4 for i in range(n)], pa.float32()),
+            "amt": pa.array([decimal.Decimal(i) / 100 for i in range(n)], pa.decimal128(10, 2)),
+            "ts": pa.array([base + dt.timedelta(seconds=i) for i in range(n)], pa.timestamp("ms", tz="Asia/Taipei")),
+            "nts": pa.array([(base + dt.timedelta(minutes=i)).replace(tzinfo=None) for i in range(n)], pa.timestamp("s")),
+            "s": pa.array([f"v{i % 50}" for i in range(n)], pa.string()).dictionary_encode(),
+            "ls": pa.array([None if i % 9 == 0 else f"w{i}" for i in range(n)], pa.large_string()),
+            "day": pa.array([dt.date(2024, 1, 1) + dt.timedelta(days=i % 90) for i in range(n)], pa.date32()),
+            "t": pa.array([i * 1000 for i in range(n)], pa.time32("ms")),
+        })
+    left, right = table(False, False), table(True, True)
+    root = d("keep_types")
+    write_parquet(left, f"{root}/l", parts=2)
+    write_parquet(right, f"{root}/r", parts=2)
+    cols = ", ".join(c for c in left.column_names if c != "s") + ", CAST(s AS VARCHAR)"
+    exp = oracle(f"SELECT {cols} FROM l", f"SELECT {cols} FROM r", {"l": left, "r": right})
+    for fmt in ["parquet", "orc"]:
+        out = f"{root}/{fmt}"
+        run(["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", out, "--format", fmt], expect_exit=1)
+        f0 = sorted(os.listdir(f"{out}/diff"))[0]
+        sch = (paorc.ORCFile(f"{out}/diff/{f0}").schema if fmt == "orc" else pq.read_schema(f"{out}/diff/{f0}"))
+        want = {"k": pa.int16(), "qty": pa.int64(), "f": pa.float32(), "amt": pa.decimal128(10, 2),
+                "ts": pa.timestamp("ms", tz="Asia/Taipei"), "nts": pa.timestamp("s"), "s": pa.string(),
+                "ls": pa.large_string(), "day": pa.date32(), "t": pa.time32("ms")}
+        if fmt == "parquet":  # Parquet has no second unit
+            want.update(nts=pa.timestamp("ms"))
+        if fmt == "orc":  # ORC itself has no other units, zone names or large strings
+            want.update(ts=pa.timestamp("ns", tz="UTC"), nts=pa.timestamp("ns"), ls=pa.string(), t=pa.string())
+        for c, ty in want.items():
+            if ty is not None:
+                check("type", sch.field(c).type == ty, f"{fmt} {c}: {sch.field(c).type}, want {ty}")
+        if fmt == "parquet":
+            got = read_output(out)
+            exp_cols = [c for c in left.column_names if c != "s"] + ["s"]
+            idx = [list(got[2].names[2:]).index(c) for c in exp_cols]
+            reorder = lambda cnt: Counter({tuple(k[i] for i in idx): v for k, v in cnt.items()})
+            check("rows", reorder(got[0]) == exp[0] and reorder(got[1]) == exp[1], "rows differ from the oracle")
+        js = json.load(open(f"{out}/schema.json"))
+        wa = {c["name"]: c["written_as"] for c in js["columns"]}
+        check("schema.json", wa["amt"] == "decimal128(10, 2)" and wa["qty"] == "int64", str(wa))
 
 
 def main():

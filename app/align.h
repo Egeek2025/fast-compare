@@ -21,6 +21,9 @@ struct ColumnPlan {
   std::string src[2];                        // source column name, left / right
   std::shared_ptr<arrow::DataType> type[2];  // source type, left / right
   std::shared_ptr<arrow::DataType> canon;    // both sides are cast to this
+  // Type written to the output: the source type when both sides have the same one (a CSV
+  // side counts as the other side's type), else canon.
+  std::shared_ptr<arrow::DataType> out;
   std::shared_ptr<arrow::DataType> phys;     // physical type hashed: int64/int32/float64/bool/utf8
   nkdiff::Type nk = nkdiff::Type::String;
   std::string rule;                          // how the type was chosen, for the plan output
@@ -35,7 +38,7 @@ struct Plan {
   // ("\N") that still mean NULL in string columns.
   std::vector<std::string> csv_string_null_tokens[2];
   nkdiff::Schema nk_schema;
-  std::shared_ptr<arrow::Schema> out_schema;  // _side, _count, then the compared columns (canon types)
+  std::shared_ptr<arrow::Schema> out_schema;  // _side, _count, then the compared columns (out types)
 
   nlohmann::json to_json() const;
   // Source columns to read on one side, in plan order.
@@ -60,5 +63,8 @@ void convert_batch(const Plan& plan, const Config& cfg, int side, const arrow::R
 
 // Turns physical arrays (as decoded from the row encoding) back into canonical types.
 std::shared_ptr<arrow::Array> to_canonical(const ColumnPlan& col, const std::shared_ptr<arrow::Array>& phys);
+
+// Canonical array -> the column's output type (col.out).
+std::shared_ptr<arrow::Array> to_output(const ColumnPlan& col, const std::shared_ptr<arrow::Array>& canon);
 
 }  // namespace fastcmp

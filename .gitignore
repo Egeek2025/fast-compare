@@ -8,3 +8,4 @@ __pycache__/
 .el-build/
 /dist/
 site/
+tests/hive3/target/

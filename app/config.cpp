@@ -193,9 +193,9 @@ void load_yaml(const std::string& path, Config& cfg) {
   if (const auto o = root["output"]) {
     if (o["uri"]) cfg.out = o["uri"].as<std::string>();
     if (o["path"]) cfg.out = o["path"].as<std::string>();
-    if (o["format"] && o["format"].as<std::string>() != "parquet")
-      throw std::invalid_argument("only output.format: parquet is available in this version");
+    if (o["format"]) cfg.out_format = o["format"].as<std::string>();
     if (o["compression"]) cfg.compression = o["compression"].as<std::string>();
+    if (o["compat"]) cfg.compat = o["compat"].as<std::string>();
     if (o["overwrite"]) cfg.overwrite = o["overwrite"].as<bool>();
     if (const auto d = o["dictionary"]) {
       if (d["auto"]) cfg.dictionary_auto = d["auto"].as<bool>();

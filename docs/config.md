@@ -53,6 +53,8 @@ storage:
 output:
   path: /data/diff/orders_20261218
   compression: zstd
+  # format: orc                   # 或 parquet（默认）
+  # compat: hive3                 # 给 Hive 3.x 读：snappy，Hive 认得的时间戳
   overwrite: false
 ```
 
@@ -136,14 +138,15 @@ YAML 里双引号中的 `\t`、`\x01` 会先被 YAML 转成真正的控制字符
 | 字段 | 类型 | 默认 | 说明 |
 |---|---|---|---|
 | `path`（或 `uri`） | 字符串 | | 输出目录。命令行 `-o` |
-| `format` | 字符串 | `parquet` | 只能是 `parquet` |
-| `compression` | 字符串 | `zstd` | `zstd`、`snappy`、`gzip`、`lz4`、`none`。命令行 `--compression` |
+| `format` | 字符串 | `parquet` | `parquet` 或 `orc`。命令行 `--format` |
+| `compression` | 字符串 | `zstd`（`compat: hive3` 时 `snappy`） | `zstd`、`snappy`、`gzip`（或 `zlib`）、`lz4`、`none`。命令行 `--compression` |
+| `compat` | 字符串 | `none` | `none` 或 `hive3`：写 Hive 3.x 能读的文件（snappy；Parquet 用 INT96 时间戳和文件尾 `writer.time.zone=UTC`，ORC 不用带时区的时间戳），见[命令行参考](cli.md#fastcmp-diff)。命令行 `--compat` |
 | `overwrite` | 布尔 | `false` | 替换已有的输出目录。命令行 `--overwrite` |
 | `dictionary.auto` | 布尔 | `true` | 抽样决定哪些列不用字典编码。命令行 `--no-auto-dictionary` 等于设 `false` |
 | `dictionary.off` | 字符串列表 | | 这些输出列不用字典编码。命令行 `--dictionary-off` |
 | `dictionary.on` | 字符串列表 | | 这些输出列总用字典编码。命令行 `--dictionary-on` |
 
-`diff` 和 `delta` 都按 `output` 写 Parquet；`analyze` 只用 `path`、`overwrite`。
+`diff` 和 `delta` 都按 `output` 写 Parquet 或 ORC；`analyze` 只用 `path`、`overwrite`。
 
 ## delta / analyze
 

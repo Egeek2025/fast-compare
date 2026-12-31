@@ -105,7 +105,9 @@ fastcmp diff --left /data/a --right /data/b -o /data/diff_ab --ignore etl_time
 | `--spill-dir DIR` | 见下 | 落盘文件放哪里（必须是本地目录） |
 | `--spill-compression C` | `none` | `none` 或 `lz4`：lz4 让落盘文件约小一半，每落盘 1 GB 多用约 2 核秒 |
 | `--no-disk-check` | 关 | 跳过落盘空间检查 |
-| `--compression C` | `zstd` | 输出 Parquet 的压缩：`zstd`、`snappy`、`gzip`、`lz4`、`none` |
+| `--format F` | `parquet` | 输出文件格式：`parquet` 或 `orc`，见下面的“输出格式” |
+| `--compression C` | `zstd`（`--compat hive3` 时 `snappy`） | 输出文件的压缩：`zstd`、`snappy`、`gzip`（ORC 里叫 `zlib`，两个名字都可以）、`lz4`、`none` |
+| `--compat M` | `none` | `none` 或 `hive3`：写 Hive 3.x 能读的文件，见下面的“给 Hive 3 读” |
 | `--dictionary-off a,b` | | 这些输出列不用字典编码 |
 | `--dictionary-on c` | | 这些输出列总用字典编码 |
 | `--no-auto-dictionary` | 关 | 不抽样决定字典编码 |
@@ -116,6 +118,22 @@ fastcmp diff --left /data/a --right /data/b -o /data/diff_ab --ignore etl_time
 - 给了 `--spill-dir D` 时放在 `D/fastcmp-<id>`。
 - 运行前检查剩余空间：不足估算值的一半时报错退出，不足估算值时只打印警告。`--no-disk-check` 关掉检查。
 - 结束时（成功或失败）都会删除。
+
+**输出格式**：
+
+- 文件是 `diff/part-NNNNN.parquet` 或 `diff/part-NNNNN.orc`。
+- 每列的类型和源表相同：两边类型相同的列（CSV 一边算作另一边的类型）原样写，如 `int32`、`decimal(10,2)`、`timestamp(ms, Asia/Taipei)`；两边类型不同的列按比较用的统一类型写（见[比对规则](rules.md#类型怎样统一)）。每列实际写成什么记在 `schema.json` 的 `written_as`。
+- 写出的值是比较时的值：用了 `--trim-strings`、`--empty-as-null` 时，字符串是处理过的。
+- 文件格式本身没有的类型取最近的：Parquet 没有秒单位，秒级时间戳写成毫秒。ORC 的时间戳都是纳秒，时区名不保存（带时区的写成 UTC 时刻）；时刻（time）写成文本，如 `08:30:00.250`；无符号整数写成更宽的有符号整数，`uint64` 写成 `decimal(20,0)`。
+
+**给 Hive 3 读**：Hive 3.1 自带 parquet-mr 1.10 和 ORC 1.5，常见的 Hadoop 构建没有 zstd 本地库，读默认输出会报 `Can not read value at 0 in block -1`（原因是 `native zStandard library not available`）；ORC 1.5 根本不认 zstd（`Unknown compression`），也不认带时区的时间戳（`Type 10 has an unknown kind`）。加 `--compat hive3` 后：
+
+- 压缩改用 `snappy`。显式写了 `--compression` 时以它为准；写的不是 `snappy`、`gzip`/`zlib`、`none` 时打印警告。
+- Parquet：时间戳写成 INT96，文件尾写 `writer.time.zone=UTC`。不写的话 Hive 会把 INT96 按集群时区平移（在台北差 8 小时）。文件比 zstd 大约 50%。
+- ORC：带时区的时间戳写成不带时区的 UTC 时间；不带时区的照原样写。
+- 其他类型不变。
+
+Hive 2.x、Spark、Trino、pyarrow 不需要这个开关。仓库里的 `tests/hive3/run.sh` 用 hive-exec 3.1.3 自己的 Parquet 和 ORC 读取代码检查一个输出目录（需要 Java 和 Maven）。
 
 **字典编码**：默认抽样第一个写出的文件（最多 65,536 行），不同值超过一半的列不用字典编码（布尔列、抽样里非 NULL 值不到 1000 个的列不判断，保持字典编码），所有文件都按这个结果写，记在 `summary.json` 的 `output.dictionary_off`。`--dictionary-off`、`--dictionary-on` 优先于抽样。
 
@@ -154,7 +172,9 @@ fastcmp delta --left hdfs:///ods.db/t/ds=2026-12-18 --right hdfs:///ods.db/t/ds=
 | `--exclude a,'plat_*'` | | 不参与比较、但写进输出的列；支持通配。可以和作业文件里的叠加 |
 | `--on-duplicate M` | `fail` | 只在给了 `--key` 时有用。主键重复时：`fail` 报错退出；`separate` 把重复主键的行写到 `duplicates/`；`multiset` 同一主键内整行相同的抵消，剩下的记 D 和 I。没有主键时重复行本来就按份数比，这个设置不起作用 |
 | `--delete-values` | 关 | 有主键时 D 行带上旧行的值（默认只有主键列有值） |
-| `--compression C` | `zstd` | 变更行 Parquet 的压缩 |
+| `--format F` | `parquet` | 变更行的文件格式：`parquet` 或 `orc`，规则和 `diff` 相同 |
+| `--compression C` | `zstd`（`--compat hive3` 时 `snappy`） | 变更行文件的压缩 |
+| `--compat M` | `none` | `none` 或 `hive3`，和 `diff` 相同 |
 | `--group-by 列[:day\|:month\|:year]` | | 报告里按这一列分组统计，如 `create_time:month`。带单位时列必须是日期、时间戳或文本 |
 | `--table NAME` | | 报告里显示的表名 |
 | `--checkpoint-days N` | `7` | 报告的存储估算：第 1 年每几天一个检查点 |
@@ -195,7 +215,7 @@ fastcmp analyze -c tables.yaml -o /reports/2026-12      # 多张表、每张表�
 | 参数 | 说明 |
 |---|---|
 | `-o, --out DIR` | 可选。不给时把中文报告（Markdown）打印到标准输出；给了时写 `report.md`、`report.json` |
-| 没有 `--compression`、`--delete-values` | 不写变更行，用不到 |
+| 没有 `--format`、`--compression`、`--compat`、`--delete-values` | 不写变更行，用不到 |
 
 - 两种用法：用 `--left`、`--right` 比一对快照；或者用 `-c` 指定带 [`tables:`](config.md#tables) 的作业文件，一次评估多张表，每张表可以有多对日期。作业文件里有 `tables:` 时，`--left`、`--right` 不起作用。
 - 有多张表时，输出目录里每张表一个子目录，顶层另有按可省存储排序的 `summary.md` 和 `summary.json`，见[输出格式：analyze](output.md#analyze-的输出)。
@@ -244,7 +264,7 @@ fastcmp schema -c job.yaml
 
 ```bash
 $ fastcmp version
-fastcmp 0.1.0 (Arrow 26.0.1)
+fastcmp 0.2.0 (Arrow 26.0.1)
 ```
 
 ## 环境变量

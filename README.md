@@ -140,7 +140,7 @@ nkdiff::SpillDiffStats st = d.finish([&](int partition) { return make_my_sink(pa
 
 ## fastcmp 命令行工具（第一期）
 
-`fastcmp` 比对两个目录或文件（Parquet、ORC、CSV/DSV），把两边多出来的行写成一个 Parquet 目录。输入和输出可以是本地路径、`s3://` 或 `hdfs://`，两边可以在不同的存储上（见下面“读写 S3 和 HDFS”）。不需要主键：同样的行出现几次就比几次（多重集）。只读一遍数据：读的同时按行哈希分区落盘，再逐个分区抵消，剩下的就是差异。
+`fastcmp` 比对两个目录或文件（Parquet、ORC、CSV/DSV），把两边多出来的行写成一个 Parquet 或 ORC 目录（`--format orc`），列的类型和源表相同。输入和输出可以是本地路径、`s3://` 或 `hdfs://`，两边可以在不同的存储上（见下面“读写 S3 和 HDFS”）。不需要主键：同样的行出现几次就比几次（多重集）。只读一遍数据：读的同时按行哈希分区落盘，再逐个分区抵消，剩下的就是差异。
 
 ```
 fastcmp diff --left /data/a --right /data/b -o /data/diff_ab \
@@ -157,6 +157,10 @@ fastcmp diff --left /data/a --right /data/b -o /data/diff_ab \
 - `_SUCCESS`：写完的标记。先写到同级的临时目录，完成后一次改名，所以看到目录就说明结果完整。
 
 输出编码：第一个写出的文件抽样最多 65,536 行，不同值超过一半的列（如订单号、时间戳）不用字典编码，所有文件共用这个结果，写进 `summary.json` 的 `output.dictionary_off`。1 亿行时抵消加写出快约 7%，文件略小。`--dictionary-off a,b`、`--dictionary-on c` 手动指定，优先于抽样；`--no-auto-dictionary` 关掉抽样。
+
+输出格式：`--format parquet`（默认）或 `--format orc`。两边类型相同的列按源表的类型写（`int32`、`decimal(10,2)`、时间戳的单位和时区都不变），两边不同的列按比较类型写，`schema.json` 的 `written_as` 记着每列写成了什么。
+
+给 Hive 3 读：加 `--compat hive3`（或 YAML 里 `output: {compat: hive3}`），Parquet 和 ORC 都适用。Hive 3.1 自带 parquet-mr 1.10 和 ORC 1.5，常见的 Hadoop 构建没有 zstd 本地库，读 zstd 的 Parquet 会报 `Can not read value at 0 in block -1`；ORC 1.5 不认 zstd，也不认带时区的时间戳。兼容模式改用 snappy 压缩（显式写了 `--compression` 则以它为准，并提示风险）；Parquet 时间戳写成 INT96，并在文件尾写 `writer.time.zone=UTC`，否则 Hive 会按集群时区把时间平移（台北差 8 小时）；ORC 里带时区的时间戳写成 UTC 时间。代价是 Parquet 文件比 zstd 大约 50%。`tests/hive3/run.sh` 用 hive-exec 3.1.3 自己的 Parquet 和 ORC 读取代码检查输出，需要 Java 和 Maven。
 
 常用选项：`--compare a,b,c` 只比这些列；`--ignore` 排除非业务列；`--rename right.ORDER_ID=order_id`；`--by-position` 按列位置配对；`--trim-strings`、`--empty-as-null`；`--left-delimiter '|'`、`--right-delimiter '\x01'`；`--memory 8GB` 决定分区数；`--spill-dir` 指定落盘目录；`--overwrite`。复杂的比对可以写成 YAML，用 `--config job.yaml`，样例见 `app/example.yaml`。
 
@@ -225,7 +229,7 @@ scripts/el-build.sh el8                 # 或者：在容器里构建、测试�
 
 ### 测试
 
-- `tests/e2e.py`：14 个端到端场景，每个都用 DuckDB 的 `EXCEPT ALL` 逐行核对：各种类型和边界值（NULL、空串、NaN、-0.0、decimal 精度、时间戳单位和时区、重复行）、20 万行随机数据配不同分区数和线程数、Parquet 对 CSV、CSV 对 CSV、ORC 对 Parquet、两边一致、列选项、字符串选项、嵌套列、覆盖输出、错误输入、YAML、CSV 的 NULL 约定。在 AddressSanitizer 和 UBSan 下也全部通过。
+- `tests/e2e.py`：17 个端到端场景，每个都用 DuckDB 的 `EXCEPT ALL` 逐行核对：各种类型和边界值（NULL、空串、NaN、-0.0、decimal 精度、时间戳单位和时区、重复行）、20 万行随机数据配不同分区数和线程数、Parquet 对 CSV、CSV 对 CSV、ORC 对 Parquet、两边一致、列选项、字符串选项、嵌套列、覆盖输出、错误输入、YAML、CSV 的 NULL 约定、输出编码、Hive 3 兼容、ORC 输出、保持源表类型。在 AddressSanitizer 和 UBSan 下也全部通过。
 
 ```
 python tests/e2e.py --bin build/fastcmp

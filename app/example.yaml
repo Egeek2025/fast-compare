@@ -39,4 +39,5 @@ output:
   path: /data/diff/orders_20261218
   format: parquet
   compression: zstd
+  # compat: hive3       # write Parquet that Hive 3.x can read (snappy, INT96 timestamps)
   overwrite: false

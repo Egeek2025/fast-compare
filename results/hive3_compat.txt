@@ -1,0 +1,30 @@
+Hive 3.1.3 compatibility, checked with hive-exec 3.1.3 (ParquetHiveSerDe + MapredParquetInputFormat,
+parquet-mr 1.10.0, hadoop-client 3.1.0), tests/hive3/run.sh. 2026-12-31.
+
+default output (Parquet 2.6 from parquet-cpp-arrow 26.0.1, zstd, INT64 timestamps):
+  ParquetDecodingException: Can not read value at 0 in block -1
+    cause: native zStandard library not available: this version of libhadoop was built without zstd support.
+snappy, INT64 timestamps:
+  ClassCastException: LongWritable cannot be cast to TimestampWritableV2 (Hive 3 reads only INT96 timestamps)
+snappy, INT96 timestamps, no footer zone:
+  reads, but timestamps move by the reader's zone offset (01:02:03 shows as 09:02:03 in Asia/Taipei)
+--compat hive3 (snappy, INT96, writer.time.zone=UTC):
+  all 16 output files read; same values in Asia/Taipei, UTC and America/Los_Angeles;
+  decimal(38,2) in the file reads into decimal(38,2), decimal(10,2) and decimal(12,4) table columns.
+
+20M vs 20M rows: --compat hive3 output 799 MB (zstd default 532 MB); cancel+write 5.0 s.
+
+2026-12-31 rebased onto main 6dddaf1 (S3/HDFS output, delta): delta --compat hive3 too.
+delta --key id --compat hive3 --delete-values, 400-row snapshots: every delta/ file SNAPPY, ts INT96,
+footer writer.time.zone=UTC; same rows as the default output (tests/e2e_delta.py hive3_compat_output).
+tests/hive3/run.sh on that delta/ with -Duser.timezone=Asia/Taipei: all 16 files OK, ts wall time matches.
+
+2026-12-31 ORC output (--format orc) and source-typed output columns.
+Hive 3.1.3 bundles ORC 1.5.8. Arrow C++ ORC files, read with hive-exec 3.1.3 OrcInputFormat/OrcSerde:
+  zstd:                         FAIL Unknown compression
+  timestamp with zone column:   FAIL Type 10 has an unknown kind (TIMESTAMP_INSTANT; ORC 1.6+)
+  --format orc --compat hive3:  snappy, zoned timestamps written as plain UTC -> all 16 files OK in
+                                Asia/Taipei, America/Los_Angeles and UTC, same wall times in all three
+  delta --format orc --compat hive3 --key id --delete-values: all 16 files OK (Asia/Taipei)
+Columns with the same type on both sides are now written in that type (decimal(10,2), int16,
+timestamp(ms, Asia/Taipei), ...); Parquet with --compat hive3 and decimal(10,2) read OK as decimal(10,2).

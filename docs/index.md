@@ -1,6 +1,6 @@
 # fast-compare 使用手册
 
-fast-compare 比对两份大表数据，告诉你哪些行不一样。它不要求表有主键，允许完全重复的行，数据可以在本地、S3 或 HDFS 上，格式可以是 Parquet、ORC 或 CSV。
+fast-compare 比对两份大表数据，告诉你哪些行不一样。它不要求表有主键，允许完全重复的行，数据可以在本地、S3 或 HDFS 上，格式可以是 Parquet、ORC 或 CSV；结果写成 Parquet 或 ORC，列的类型和源表相同。
 
 它包括：
 

@@ -13,8 +13,8 @@
 ## 部署
 
 ```bash
-spark-submit --jars nkdiff-spark-0.1.0.jar ...
-pyspark      --jars nkdiff-spark-0.1.0.jar
+spark-submit --jars nkdiff-spark-0.2.0.jar ...
+pyspark      --jars nkdiff-spark-0.2.0.jar
 ```
 
 - jar 里带 x86_64 和 aarch64 两种 JNI 库，执行器按自己的架构加载，不用另外分发 .so。

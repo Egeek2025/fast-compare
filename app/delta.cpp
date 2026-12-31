@@ -185,6 +185,8 @@ class DeltaParquetSink : public nkdiff::KeyedSink {
     uint64_t files = 0, bytes = 0, rows = 0, dup_files = 0, dup_rows = 0;
     std::once_flag decided;
     std::shared_ptr<parquet::WriterProperties> props;
+    std::shared_ptr<parquet::ArrowWriterProperties> arrow_props =
+        parquet::ArrowWriterProperties::Builder().store_schema()->build();  // keeps the source types for Arrow readers
     std::vector<std::string> dictionary_off;
   };
   DeltaParquetSink(Shared& sh, int partition) : sh_(sh), partition_(partition) {}
@@ -270,16 +272,22 @@ class DeltaParquetSink : public nkdiff::KeyedSink {
       arrays.push_back(ok(sb.Finish(), "finish"));
     }
     for (size_t c = 0; c < plan.cols.size(); ++c)
-      arrays.push_back(phys_to_canon(plan.cols[c], finish_column(cols_[which][c], n)));
+      arrays.push_back(to_output(plan.cols[c], phys_to_canon(plan.cols[c], finish_column(cols_[which][c], n))));
     auto batch = arrow::RecordBatch::Make(which == 0 ? sh_.schema : sh_.dup_schema, n, arrays);
-    std::call_once(sh_.decided, [&] { sh_.props = writer_props(*sh_.cfg, plan, *batch, &sh_.dictionary_off); });
+    std::call_once(sh_.decided, [&] {
+      if (sh_.cfg->out_format == "parquet") sh_.props = writer_props(*sh_.cfg, plan, *batch, &sh_.dictionary_off);
+    });
     const Location& dir = which == 0 ? *sh_.data_dir : *sh_.dup_dir;
     char name[64];
-    std::snprintf(name, sizeof name, "/part-%05d.parquet", partition_);
+    std::snprintf(name, sizeof name, "/part-%05d%s", partition_, output_ext(*sh_.cfg));
     const std::string path = dir.path + name;
     auto file = ok(dir.fs->OpenOutputStream(path), "create " + dir.uri(path));
     auto table = ok(arrow::Table::FromRecordBatches({batch}), "table");
-    ok(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), file, 1 << 20, sh_.props), "write " + dir.uri(path));
+    try {
+      write_output_file(*sh_.cfg, file, table, sh_.props, sh_.arrow_props);
+    } catch (const std::exception& e) {
+      throw std::runtime_error(std::string(e.what()) + ": " + dir.uri(path));
+    }
     const uint64_t bytes = static_cast<uint64_t>(ok(file->Tell(), "tell"));
     ok(file->Close(), "close " + dir.uri(path));
     std::lock_guard<std::mutex> g(sh_.mu);
@@ -405,7 +413,7 @@ DeltaResult run_delta(const Config& cfg, const Plan& plan, const Dataset& left, 
   shared.data_dir = data_dir;
   shared.dup_dir = dup_dir;
   shared.tombstones = !cfg.delete_values;
-  codec_of(cfg.compression);
+  check_output(cfg);
   arrow::FieldVector f{arrow::field("_op", arrow::utf8(), false), arrow::field("_count", arrow::int64(), false),
                        arrow::field("_changed", arrow::utf8(), true)};
   arrow::FieldVector fd{arrow::field("_side", arrow::utf8(), false)};
@@ -415,6 +423,15 @@ DeltaResult run_delta(const Config& cfg, const Plan& plan, const Dataset& left, 
   }
   shared.schema = arrow::schema(f);
   shared.dup_schema = arrow::schema(fd);
+  if (cfg.compat == "hive3") {  // same footer and timestamps as diff's ParquetPartitionSink
+    auto md = arrow::key_value_metadata({"writer.time.zone"}, {"UTC"});
+    shared.schema = shared.schema->WithMetadata(md);
+    shared.dup_schema = shared.dup_schema->WithMetadata(md);
+    parquet::ArrowWriterProperties::Builder ab;
+    ab.enable_deprecated_int96_timestamps();
+    ab.store_schema();  // also writes the footer key-value metadata
+    shared.arrow_props = ab.build();
+  }
   if (data_dir || dup_dir) {
     res.stats = diff.finish([&](int p) { return std::make_unique<DeltaParquetSink>(shared, p); });
   } else {

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <arrow/api.h>
+#include <arrow/io/interfaces.h>
 #include <parquet/properties.h>
 
 #include <memory>
@@ -39,6 +40,21 @@ std::shared_ptr<arrow::Array> finish_column(OutColumn& c, int64_t n);
 std::shared_ptr<arrow::Array> phys_to_canon(const ColumnPlan& c, const std::shared_ptr<arrow::Array>& a);
 
 parquet::Compression::type codec_of(const std::string& s);
+
+// Output file format (cfg.out_format: parquet | orc). check_output rejects an unknown
+// format or codec before any work; output_ext is ".parquet" or ".orc".
+void check_output(const Config& cfg);
+const char* output_ext(const Config& cfg);
+
+// Writes one output file. Parquet uses props / arrow_props (from writer_props and the compat
+// mode). ORC uses cfg.compression; types ORC lacks are written as the nearest it has (time of
+// day as text, durations as int64, unsigned integers as the next wider signed type, uint64 as
+// decimal(20,0)), and with compat hive3 timestamps that carry a time zone are written as plain
+// timestamps (UTC wall clock), since Hive 3's ORC reader has no timestamp with local time zone.
+void write_output_file(const Config& cfg, const std::shared_ptr<arrow::io::OutputStream>& out,
+                       const std::shared_ptr<arrow::Table>& table,
+                       const std::shared_ptr<parquet::WriterProperties>& props,
+                       const std::shared_ptr<parquet::ArrowWriterProperties>& arrow_props);
 
 // Writer settings: compression and dictionary encoding. With cfg.dictionary_auto, samples
 // up to 64k rows of `batch` and turns dictionary encoding off for plan columns where more
