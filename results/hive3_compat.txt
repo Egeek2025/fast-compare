@@ -28,3 +28,15 @@ Hive 3.1.3 bundles ORC 1.5.8. Arrow C++ ORC files, read with hive-exec 3.1.3 Orc
   delta --format orc --compat hive3 --key id --delete-values: all 16 files OK (Asia/Taipei)
 Columns with the same type on both sides are now written in that type (decimal(10,2), int16,
 timestamp(ms, Asia/Taipei), ...); Parquet with --compat hive3 and decimal(10,2) read OK as decimal(10,2).
+
+2026-12-31 numeric check (report: decimal(10,0) 0 written as NULL; not reproduced).
+Sources Parquet (decimal as FIXED_LEN_BYTE_ARRAY and as INT32/INT64), ORC, CSV; columns int8..int64,
+uint8..uint64, float32, float64, decimal(1,0)(5,0)(10,0)(18,0)(10,2)(18,4)(20,0)(38,0)(38,10); values
+0, 0, NULL, 1, -1, max, min, 0, 0. fastcmp 0.1.0 (release el9-x86_64 package) and 0.2.x: every value
+written as the source value (pyarrow). Hive 3.1.3 row-mode reader, vectorized Parquet reader and ORC
+reader with DECIMAL_64 (Java 8, since Hive's Kryo plan code fails on Java 21): every 0 reads as 0.
+Found and fixed:
+  - Hive reads a Parquet uint32 above 2^31 as NULL -> --compat hive3 writes unsigned as wider signed.
+  - uint64 above 2^63 made fastcmp exit 2 (cast to int64) -> hashed as its 64 bits.
+  - a row group whose column is all NULL had an empty dictionary; Hive's vectorized Parquet reader
+    failed with ArrayIndexOutOfBoundsException 0 -> such columns are written without dictionary.

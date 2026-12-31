@@ -96,8 +96,11 @@ void unify(ColumnPlan& c, bool csv[2], bool csv_strings) {
   if (k[0] == k[1]) {
     switch (k[0]) {
       case Kind::Int:
-        if (t[0]->Equals(*t[1]) && t[0]->id() != arrow::Type::UINT64)
+        if (t[0]->Equals(*t[1]))  // uint64 is hashed as its 64 bits (see convert_batch)
           return set(t[0], arrow::int64(), nkdiff::Type::Int64, "same integer type");
+        if (t[0]->id() == arrow::Type::UINT64 || t[1]->id() == arrow::Type::UINT64)
+          return set(arrow::decimal128(38, 0), arrow::utf8(), nkdiff::Type::String,
+                     "uint64 and another integer: compared as decimal(38,0)");
         return set(arrow::int64(), arrow::int64(), nkdiff::Type::Int64, "integers widened to int64");
       case Kind::Float:
         if (t[0]->id() == arrow::Type::FLOAT && t[1]->id() == arrow::Type::FLOAT)
@@ -396,6 +399,9 @@ void convert_batch(const Plan& plan, const Config& cfg, int side, const arrow::R
       case arrow::Type::DECIMAL128:
         a = cast(a, arrow::utf8(), c.name);
         break;
+      case arrow::Type::UINT64:  // same 64 bits: values above 2^63 are not in int64's range
+        a = ok(a->View(arrow::int64()), "view uint64");
+        break;
       default:
         a = cast(a, c.phys, c.name);
         break;
@@ -440,8 +446,8 @@ std::shared_ptr<arrow::Array> to_canonical(const ColumnPlan& c, const std::share
   switch (c.canon->id()) {
     case arrow::Type::DATE32: case arrow::Type::TIMESTAMP: case arrow::Type::TIME64: case arrow::Type::DURATION:
       return ok(phys->View(c.canon), "view canonical");
-    case arrow::Type::DECIMAL128:
-      return cast(phys, c.canon, c.name);
+    case arrow::Type::UINT64:
+      return ok(phys->View(c.canon), "view uint64");
     default:
       return cast(phys, c.canon, c.name);
   }

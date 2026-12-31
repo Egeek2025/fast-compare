@@ -146,39 +146,64 @@ void write_output_file(const Config& cfg, const std::shared_ptr<arrow::io::Outpu
                        const std::shared_ptr<arrow::Table>& table,
                        const std::shared_ptr<parquet::WriterProperties>& props,
                        const std::shared_ptr<parquet::ArrowWriterProperties>& arrow_props) {
-  if (cfg.out_format != "orc") {
-    ok(parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), out, 1 << 20, props, arrow_props), "write parquet");
-    return;
-  }
+  const bool orc_out = cfg.out_format == "orc";
+  const bool hive3 = cfg.compat == "hive3";
   std::shared_ptr<arrow::Table> t = table;
   for (int i = 0; i < t->num_columns(); ++i) {
     const auto& f = t->schema()->field(i);
     const auto& ty = f->type();
-    std::shared_ptr<arrow::DataType> to;  // ORC has no such type: the nearest one it has
+    // ORC has no such type, or Hive 3 cannot read it (it has no unsigned integers and reads a
+    // Parquet uint32 above 2^31 as NULL): the nearest type that both have.
+    std::shared_ptr<arrow::DataType> to;
+    const bool fix_unsigned = orc_out || hive3;
     switch (ty->id()) {
-      case arrow::Type::TIME32: case arrow::Type::TIME64: to = arrow::utf8(); break;  // "08:30:00.250"
-      case arrow::Type::DURATION: to = arrow::int64(); break;
+      case arrow::Type::TIME32: case arrow::Type::TIME64: if (orc_out) to = arrow::utf8(); break;  // "08:30:00.250"
+      case arrow::Type::DURATION: if (orc_out) to = arrow::int64(); break;
+      default: break;
+    }
+    if (fix_unsigned) switch (ty->id()) {
       case arrow::Type::UINT8: to = arrow::int16(); break;
       case arrow::Type::UINT16: to = arrow::int32(); break;
       case arrow::Type::UINT32: to = arrow::int64(); break;
       case arrow::Type::UINT64: to = arrow::decimal128(20, 0); break;
-      case arrow::Type::TIMESTAMP: {
-        const auto& ts = static_cast<const arrow::TimestampType&>(*ty);
-        // Hive 3's ORC reader has no timestamp with local time zone: same int64 values, UTC wall clock.
-        if (cfg.compat == "hive3" && !ts.timezone().empty()) to = arrow::timestamp(ts.unit());
-        break;
-      }
       default: break;
     }
+    if (orc_out && hive3 && ty->id() == arrow::Type::TIMESTAMP &&
+        !static_cast<const arrow::TimestampType&>(*ty).timezone().empty())
+      // Hive 3's ORC reader has no timestamp with local time zone: same int64 values, UTC wall clock.
+      to = arrow::timestamp(static_cast<const arrow::TimestampType&>(*ty).unit());
     if (!to) continue;
     std::vector<std::shared_ptr<arrow::Array>> chunks;
     for (const auto& c : t->column(i)->chunks()) {
       if (ty->id() == arrow::Type::TIMESTAMP || ty->id() == arrow::Type::DURATION)
         chunks.push_back(ok(c->View(to), "view"));
       else
-        chunks.push_back(ok(arrow::compute::Cast(*c, to, arrow::compute::CastOptions::Safe()), "cast for orc"));
+        chunks.push_back(ok(arrow::compute::Cast(*c, to, arrow::compute::CastOptions::Safe()), "cast for output"));
     }
     t = ok(t->SetColumn(i, f->WithType(to), std::make_shared<arrow::ChunkedArray>(chunks, to)), "set column");
+  }
+  if (!orc_out) {
+    // A column that is NULL in every row of a row group gets an empty dictionary, and Hive's
+    // vectorized Parquet reader (the default for Hive 3 queries) fails on it with
+    // ArrayIndexOutOfBoundsException. Such a column has no values to encode: write it plain.
+    constexpr int64_t kRowGroup = 1 << 20;
+    std::vector<std::string> all_null;
+    for (int i = 0; i < t->num_columns(); ++i) {
+      const auto& col = t->column(i);
+      if (col->null_count() == 0) continue;
+      for (int64_t off = 0; off < t->num_rows(); off += kRowGroup) {
+        auto part = col->Slice(off, kRowGroup);
+        if (part->null_count() == part->length()) { all_null.push_back(t->field(i)->name()); break; }
+      }
+    }
+    auto use = props;
+    if (!all_null.empty()) {
+      parquet::WriterProperties::Builder b(*props);
+      for (const auto& name : all_null) b.disable_dictionary(name);
+      use = b.build();
+    }
+    ok(parquet::arrow::WriteTable(*t, arrow::default_memory_pool(), out, kRowGroup, use, arrow_props), "write parquet");
+    return;
   }
   namespace orc = arrow::adapters::orc;
   orc::WriteOptions o;

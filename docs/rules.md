@@ -20,8 +20,9 @@
 
 | 两边的类型 | 比较类型 | `rule` |
 |---|---|---|
-| 相同的整数类型 | 原类型 | `same integer type` |
-| 不同宽度的整数，或有 uint64 | int64 | `integers widened to int64` |
+| 相同的整数类型（包括两边都是 uint64） | 原类型 | `same integer type` |
+| 一边 uint64、另一边是别的整数 | decimal(38,0) | `uint64 and another integer: compared as decimal(38,0)` |
+| 其他不同宽度的整数 | int64 | `integers widened to int64` |
 | 两边都是 float32 | float32 | `float32, compared exactly` |
 | 其他浮点组合 | float64 | `float64, compared exactly` |
 | 整数和浮点 | float64 | `integer and float: compared as float64` |

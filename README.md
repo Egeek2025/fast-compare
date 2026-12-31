@@ -229,7 +229,7 @@ scripts/el-build.sh el8                 # 或者：在容器里构建、测试�
 
 ### 测试
 
-- `tests/e2e.py`：17 个端到端场景，每个都用 DuckDB 的 `EXCEPT ALL` 逐行核对：各种类型和边界值（NULL、空串、NaN、-0.0、decimal 精度、时间戳单位和时区、重复行）、20 万行随机数据配不同分区数和线程数、Parquet 对 CSV、CSV 对 CSV、ORC 对 Parquet、两边一致、列选项、字符串选项、嵌套列、覆盖输出、错误输入、YAML、CSV 的 NULL 约定、输出编码、Hive 3 兼容、ORC 输出、保持源表类型。在 AddressSanitizer 和 UBSan 下也全部通过。
+- `tests/e2e.py`：18 个端到端场景，每个都用 DuckDB 的 `EXCEPT ALL` 逐行核对：各种类型和边界值（NULL、空串、NaN、-0.0、decimal 精度、时间戳单位和时区、重复行）、20 万行随机数据配不同分区数和线程数、Parquet 对 CSV、CSV 对 CSV、ORC 对 Parquet、两边一致、列选项、字符串选项、嵌套列、覆盖输出、错误输入、YAML、CSV 的 NULL 约定、输出编码、Hive 3 兼容、ORC 输出、保持源表类型、所有数字类型的取值（0、正负、最大最小、NULL）原样写出。在 AddressSanitizer 和 UBSan 下也全部通过。
 
 ```
 python tests/e2e.py --bin build/fastcmp

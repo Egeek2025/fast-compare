@@ -131,7 +131,10 @@ fastcmp diff --left /data/a --right /data/b -o /data/diff_ab --ignore etl_time
 - 压缩改用 `snappy`。显式写了 `--compression` 时以它为准；写的不是 `snappy`、`gzip`/`zlib`、`none` 时打印警告。
 - Parquet：时间戳写成 INT96，文件尾写 `writer.time.zone=UTC`。不写的话 Hive 会把 INT96 按集群时区平移（在台北差 8 小时）。文件比 zstd 大约 50%。
 - ORC：带时区的时间戳写成不带时区的 UTC 时间；不带时区的照原样写。
+- 无符号整数写成更宽的有符号整数（`uint8` 写成 `int16`，`uint32` 写成 `int64`，`uint64` 写成 `decimal(20,0)`）。Hive 没有无符号整数，读 Parquet 的 `uint32` 时大于 2^31 的值会读成 NULL。
 - 其他类型不变。
+
+不论是否兼容模式，某个行组里整列都是 NULL 时，这一列不用字典编码：Hive 的向量化读取（Hive 3 查询的默认方式）遇到空字典会报 `ArrayIndexOutOfBoundsException`。
 
 Hive 2.x、Spark、Trino、pyarrow 不需要这个开关。仓库里的 `tests/hive3/run.sh` 用 hive-exec 3.1.3 自己的 Parquet 和 ORC 读取代码检查一个输出目录（需要 Java 和 Maven）。
 
@@ -264,7 +267,7 @@ fastcmp schema -c job.yaml
 
 ```bash
 $ fastcmp version
-fastcmp 0.2.0 (Arrow 26.0.1)
+fastcmp 0.2.1 (Arrow 26.0.1)
 ```
 
 ## 环境变量

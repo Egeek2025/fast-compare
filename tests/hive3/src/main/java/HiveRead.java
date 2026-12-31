@@ -44,6 +44,7 @@ public class HiveRead {
           sb.append(f.getFieldName()).append('=').append(j).append(' ');
         }
         if (first == null) first = sb.toString();
+        if (Boolean.getBoolean("all")) System.out.println("ROW " + sb);
         n++;
       }
       System.out.println("OK rows=" + n + " first: " + first);

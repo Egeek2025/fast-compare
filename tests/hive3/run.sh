@@ -4,6 +4,8 @@
 #   tests/hive3/run.sh <diff dir> <columns> <hive types> [time zone]
 #   tests/hive3/run.sh out/diff _side,_count,id,ts string:bigint:bigint:timestamp Asia/Taipei
 # Needs Java and Maven; the first run downloads hive-exec and hadoop-client 3.1.0.
+# VEC=1: read with Hive's vectorized readers instead (the default for Hive 3 queries), printing every
+# row; needs Java 8, given as JAVA8=/path/to/java8/bin/java.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 [ -f "$here/target/hiveread-1.jar" ] || (cd "$here" && mvn -q -B package dependency:copy-dependencies -DoutputDirectory=target/lib)
@@ -11,5 +13,9 @@ opens="--add-opens=java.base/java.net=ALL-UNNAMED --add-opens=java.base/java.lan
 tz=${4:-UTC}
 for f in "$1"/*.parquet "$1"/*.orc; do
   [ -f "$f" ] || continue
-  java $opens -Duser.timezone="$tz" -cp "$here/target/hiveread-1.jar:$here/target/lib/*" HiveRead "$f" "$2" "$3" 2>/dev/null | grep -aE "^OK|^FAIL|cause" || echo "FAIL no output for $f"
+  if [ -n "$VEC" ]; then
+    JAVA_TOOL_OPTIONS= ${JAVA8:-java} -Duser.timezone="$tz" -Dd64=true -cp "$here/target/hiveread-1.jar:$here/target/lib/*" HiveVecRead "$f" "$2" "$3" 2>/dev/null | grep -aE "^ROW|^OK|^FAIL|Exception" || echo "FAIL no output for $f"
+  else
+    java $opens -Duser.timezone="$tz" -cp "$here/target/hiveread-1.jar:$here/target/lib/*" HiveRead "$f" "$2" "$3" 2>/dev/null | grep -aE "^OK|^FAIL|cause" || echo "FAIL no output for $f"
+  fi
 done

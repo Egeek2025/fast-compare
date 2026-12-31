@@ -33,7 +33,7 @@ namespace fs = std::filesystem;
 using fastcmp::Config;
 
 #ifndef FASTCMP_VERSION
-#define FASTCMP_VERSION "0.2.0"
+#define FASTCMP_VERSION "0.2.1"
 #endif
 static const char* kVersion = FASTCMP_VERSION;
 

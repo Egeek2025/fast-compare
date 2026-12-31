@@ -35,7 +35,7 @@
 
 ```json
 {
-  "version": "0.2.0",
+  "version": "0.2.1",
   "run_id": "3f2a9c1b07",
   "started_at": "2026-12-20T02:00:00Z",
   "finished_at": "2026-12-20T02:01:02Z",

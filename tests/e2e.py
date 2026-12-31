@@ -655,6 +655,82 @@ def output_keeps_source_types():
         check("schema.json", wa["amt"] == "decimal128(10, 2)" and wa["qty"] == "int64", str(wa))
 
 
+@case
+def numeric_values_round_trip():
+    """Every numeric type (zero, +-1, extremes, NULL) comes out with the value it went in with, from
+    Parquet (decimals as fixed bytes and as INT32/INT64), ORC and CSV, into Parquet and ORC, with and
+    without --compat hive3."""
+    D = decimal.Decimal
+    spec = [("i8", pa.int8(), (127, -128)), ("i16", pa.int16(), (32767, -32768)),
+            ("i32", pa.int32(), (2**31 - 1, -2**31)), ("i64", pa.int64(), (2**63 - 1, -2**63)),
+            ("u8", pa.uint8(), (255, 0)), ("u16", pa.uint16(), (65535, 0)),
+            ("u32", pa.uint32(), (2**32 - 1, 0)), ("u64", pa.uint64(), (2**64 - 1, 0)),
+            ("f32", pa.float32(), (3.5, -0.0)), ("f64", pa.float64(), (1e300, -1e-300)),
+            ("d1_0", pa.decimal128(1, 0), (D(9), D(-9))), ("d5_0", pa.decimal128(5, 0), (D(99999), D(-99999))),
+            ("d10_0", pa.decimal128(10, 0), (D("9999999999"), D("-9999999999"))),
+            ("d18_0", pa.decimal128(18, 0), (D("9" * 18), D("-" + "9" * 18))),
+            ("d10_2", pa.decimal128(10, 2), (D("99999999.99"), D("-0.01"))),
+            ("d18_4", pa.decimal128(18, 4), (D("0.0001"), D("-0.0000"))),
+            ("d20_0", pa.decimal128(20, 0), (D("9" * 20), D("-1"))),
+            ("d38_0", pa.decimal128(38, 0), (D("9" * 38), D("-" + "9" * 38))),
+            ("d38_10", pa.decimal128(38, 10), (D("0.0000000001"), D("-" + "9" * 28 + ".9999999999")))]
+    def table(first_id):
+        cols = {"id": pa.array(range(first_id, first_id + 9), pa.int64())}
+        for name, ty, (hi, lo) in spec:
+            if pa.types.is_decimal(ty):
+                z, one = D(0), D(1)
+            elif pa.types.is_floating(ty):
+                z, one = 0.0, 1.0
+            else:
+                z, one = 0, 1
+            neg = one if pa.types.is_unsigned_integer(ty) else -one
+            cols[name] = pa.array([z, z, None, one, neg, hi, lo, z, z], ty)
+        return pa.table(cols)
+    left, right = table(0), table(100)
+    src = {r["id"]: r for t in (left, right) for r in t.to_pylist()}
+    root = d("numeric")
+    no_unsigned = [n for n, ty, _ in spec if not pa.types.is_unsigned_integer(ty)]
+    inputs = {
+        "parquet": lambda side, t: write_parquet(t, f"{root}/parquet/{side}"),
+        "intdec": lambda side, t: (os.makedirs(f"{root}/intdec/{side}", exist_ok=True),
+                                   pq.write_table(t, f"{root}/intdec/{side}/a.parquet", store_decimal_as_integer=True)),
+        "orc": lambda side, t: (os.makedirs(f"{root}/orc/{side}", exist_ok=True),
+                                paorc.write_table(t.select(["id"] + no_unsigned), f"{root}/orc/{side}/a.orc")),
+        "csv": lambda side, t: (os.makedirs(f"{root}/csv/{side}", exist_ok=True),
+                                pacsv.write_csv(t, f"{root}/csv/{side}/a.csv") if side == "l"
+                                else pq.write_table(t, f"{root}/csv/{side}/a.parquet")),
+    }
+    for kind, write in inputs.items():
+        write("l", left)
+        write("r", right)
+        for fmt, extra in [("parquet", []), ("orc", ["--format", "orc"]), ("parquet", ["--compat", "hive3"]),
+                           ("orc", ["--format", "orc", "--compat", "hive3"])]:
+            out = f"{root}/{kind}/out_{fmt}{len(extra)}"
+            run(["diff", "--left", f"{root}/{kind}/l", "--right", f"{root}/{kind}/r", "-o", out] + extra, expect_exit=1)
+            n = 0
+            for f in os.listdir(f"{out}/diff"):
+                t = paorc.read_table(f"{out}/diff/{f}") if f.endswith(".orc") else pq.read_table(f"{out}/diff/{f}")
+                for r in t.to_pylist():
+                    n += 1
+                    for c, v in r.items():
+                        if c in ("_side", "_count"):
+                            continue
+                        w = src[r["id"]][c]
+                        same = v == w or (v is None and w is None)
+                        check("value", same, f"{kind} -> {fmt} {extra}: id {r['id']} {c}: wrote {v!r}, source {w!r}")
+            check("rows", n == 18, f"{kind} -> {fmt} {extra}: {n} rows")
+            # A column chunk that is all NULL has no dictionary (Hive's vectorized reader fails on an empty one).
+            for f in os.listdir(f"{out}/diff"):
+                if not f.endswith(".parquet"):
+                    continue
+                md = pq.ParquetFile(f"{out}/diff/{f}").metadata
+                for g in range(md.num_row_groups):
+                    for i in range(md.num_columns):
+                        c = md.row_group(g).column(i)
+                        if c.statistics is not None and c.statistics.null_count == md.row_group(g).num_rows:
+                            check("all-null column", not c.has_dictionary_page, f"{f} {c.path_in_schema}")
+
+
 def main():
     global BIN, ROOT
     ap = argparse.ArgumentParser()
