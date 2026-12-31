@@ -76,11 +76,23 @@ struct Config {
   std::vector<std::string> key;      // primary key columns; empty = identity is every compared column
   std::vector<std::string> exclude;  // names or patterns: not compared, still written (e.g. etl_time, plat_*)
   std::string on_duplicate = "fail"; // fail | separate | multiset (key mode)
-  bool delete_values = false;        // key mode: deletes keep the old values (default: key-only tombstones)
+  bool delete_values = true;         // key mode: D rows keep the old values (false: key columns only)
   std::string group_by;              // column[:day|:month|:year]: counts per group in the report
   int checkpoint_days_year1 = 7, checkpoint_days_later = 30, retention_years = 10;
   double max_read_full = 4.0;
+
+  // Hive: create_table.sql (always written) and, with beeline_url, running it.
+  // hive_partition: partition columns and values (dt=20261231): the tables are created
+  // PARTITIONED BY these columns and this run's directories are added as that partition.
+  std::vector<std::pair<std::string, std::string>> hive_partition;
+  std::string beeline_url;                 // jdbc:hive2://host:10000/db; empty: do not run beeline
+  std::string beeline_bin = "beeline";
+  std::string beeline_user;                // beeline -n
+  std::string beeline_password_file;       // beeline -w (the password never goes on a command line)
 };
+
+// "dt=20261231,hour=08" -> {{"dt", "20261231"}, {"hour", "08"}}.
+std::vector<std::pair<std::string, std::string>> parse_partition(const std::string& s);
 
 // One table of a multi-table analyze job: its settings and the snapshot pairs to compare.
 struct TableJob {

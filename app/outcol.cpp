@@ -203,6 +203,11 @@ std::string hive_table_name(const Config& cfg, const std::string& out_uri) {
     std::string u = out_uri;
     while (!u.empty() && u.back() == '/') u.pop_back();
     base = u.substr(u.find_last_of('/') + 1);
+    // .../orders_diff/dt=20261231: the table is orders_diff, the last part is its partition.
+    while (base.find('=') != std::string::npos && u.find_last_of('/') != std::string::npos && u.find_last_of('/') > 0) {
+      u = u.substr(0, u.find_last_of('/'));
+      base = u.substr(u.find_last_of('/') + 1);
+    }
   }
   std::string name;
   for (char ch : base) {
@@ -213,9 +218,39 @@ std::string hive_table_name(const Config& cfg, const std::string& out_uri) {
   return name;
 }
 
+namespace {
+std::string quote_name(const std::string& name) {
+  std::string q = "`";
+  for (char c : name) q += c == '`' ? std::string("``") : std::string(1, c);
+  return q + "`";
+}
+std::string quote_string(const std::string& v) {
+  std::string q = "'";
+  for (char c : v) q += c == '\'' ? std::string("\\'") : c == '\\' ? std::string("\\\\") : std::string(1, c);
+  return q + "'";
+}
+}  // namespace
+
+void check_partition(const Config& cfg, const Plan& plan) {
+  for (const auto& [k, v] : cfg.hive_partition) {
+    for (char c : k)
+      if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_')
+        throw std::invalid_argument("partition column '" + k + "': use letters, digits and _");
+    if (v.empty()) throw std::invalid_argument("partition column '" + k + "' has no value");
+    std::string lk;
+    for (char c : k) lk += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    for (const auto& f : plan.out_schema->fields()) {
+      std::string lf;
+      for (char c : f->name()) lf += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      if (lf == lk)
+        throw std::invalid_argument("partition column '" + k + "' is also a column of the result; pick another name");
+    }
+  }
+}
+
 std::string hive_create_table(const Config& cfg, const std::string& table, const arrow::FieldVector& fields,
                               const std::string& location, const std::string& version) {
-  std::string out = "-- Hive table over this fastcmp " + version + " output. Change the table name as needed.\n"
+  std::string out = "-- Hive table " + table + " over this fastcmp " + version + " output.\n"
                     "-- Columns and types are those written to the files (schema.json: written_as).\n";
   bool has_ts = false;
   for (const auto& f : fields) has_ts |= f->type()->id() == arrow::Type::TIMESTAMP;
@@ -225,22 +260,36 @@ std::string hive_create_table(const Config& cfg, const std::string& table, const
     else if (has_ts)
       out += "-- Hive 3 cannot read these timestamp columns: rerun with --compat hive3 for Hive 3.\n";
   }
-  if (location.rfind("s3://", 0) == 0) out += "-- On S3, Hive usually needs the s3a:// scheme in LOCATION.\n";
+  if (location.rfind("s3://", 0) == 0) out += "-- On S3, Hive usually needs the s3a scheme in LOCATION.\n";
   out += "CREATE EXTERNAL TABLE IF NOT EXISTS " + table + " (\n";
   for (size_t i = 0; i < fields.size(); ++i) {
     std::string note;
     std::string ty = hive_type(*file_type(cfg, fields[i]->type()), &note);
-    std::string name = fields[i]->name();
-    std::string quoted = "`";
-    for (char c : name) quoted += c == '`' ? std::string("``") : std::string(1, c);
-    quoted += "`";
-    out += "  " + quoted + " " + ty + (i + 1 < fields.size() ? "," : "");
+    out += "  " + quote_name(fields[i]->name()) + " " + ty + (i + 1 < fields.size() ? "," : "");
     if (!note.empty()) out += "  -- " + note;
     out += "\n";
   }
-  std::string loc;
-  for (char c : location) loc += c == '\'' ? std::string("\\'") : std::string(1, c);
-  out += std::string(")\nSTORED AS ") + (cfg.out_format == "orc" ? "ORC" : "PARQUET") + "\nLOCATION '" + loc + "';\n";
+  out += ")\n";
+  const std::string stored = std::string("STORED AS ") + (cfg.out_format == "orc" ? "ORC" : "PARQUET");
+  if (cfg.hive_partition.empty()) {
+    out += stored + "\nLOCATION " + quote_string(location) + ";\n";
+    out += "-- An existing table is pointed at the directory of this run.\n";
+    out += "ALTER TABLE " + table + " SET LOCATION " + quote_string(location) + ";\n";
+    return out;
+  }
+  std::string cols, spec, shown;
+  for (const auto& [k, v] : cfg.hive_partition) {
+    cols += (cols.empty() ? "" : ", ") + quote_name(k) + " STRING";
+    spec += (spec.empty() ? "" : ", ") + quote_name(k) + "=" + quote_string(v);
+    shown += (shown.empty() ? "" : " ") + k + "=" + v;
+  }
+  out += "PARTITIONED BY (" + cols + ")\n" + stored + ";\n";
+  // Comments hold no ; or quote: beeline splits statements before it drops comments.
+  std::string safe;
+  for (char c : shown) safe += (c == ';' || c == '\'' || c == '"' || c == '`') ? '_' : c;
+  out += "-- This run is the partition " + safe + ", replacing that partition of an earlier run (its files stay).\n";
+  out += "ALTER TABLE " + table + " DROP IF EXISTS PARTITION (" + spec + ");\n";
+  out += "ALTER TABLE " + table + " ADD PARTITION (" + spec + ") LOCATION " + quote_string(location) + ";\n";
   return out;
 }
 

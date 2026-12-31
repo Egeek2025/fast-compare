@@ -32,6 +32,8 @@ struct ReportInput {
   std::vector<std::string> excluded;
   std::vector<std::string> dropped;
   double seconds = 0;
+  // false: duplicate counts in the stats are unknown (not counted by the engine that ran).
+  bool duplicates_counted = true;
 };
 
 // Derived numbers, also put in the JSON.

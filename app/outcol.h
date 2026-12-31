@@ -53,6 +53,10 @@ std::shared_ptr<arrow::DataType> file_type(const Config& cfg, const std::shared_
 // Arrow types before file_type), STORED AS the output format. hive_table_name is cfg.table, or the
 // last part of the output path, made a valid Hive name.
 std::string hive_table_name(const Config& cfg, const std::string& out_uri);
+// With cfg.hive_partition the table is PARTITIONED BY those columns and `location` is added as
+// that partition (an earlier one is dropped first); otherwise the table is over `location`.
+// check_partition rejects partition columns that are not plain names or clash with the result.
+void check_partition(const Config& cfg, const Plan& plan);
 std::string hive_create_table(const Config& cfg, const std::string& table, const arrow::FieldVector& fields,
                               const std::string& location, const std::string& version);
 

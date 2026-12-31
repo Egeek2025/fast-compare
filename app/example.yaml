@@ -39,5 +39,9 @@ output:
   path: /data/diff/orders_20261218
   format: parquet
   compression: zstd
-  # compat: hive3       # write Parquet that Hive 3.x can read (snappy, INT96 timestamps)
+  # compat: hive3       # write files that Hive 3.x can read (snappy, Hive-readable timestamps)
   overwrite: false
+# hive:                      # create_table.sql (always written) and running it with beeline
+#   table: audit.orders_diff
+#   partition: dt=20261218   # partitioned tables, this run as one partition
+#   beeline: jdbc:hive2://hs2:10000/audit

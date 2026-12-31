@@ -186,7 +186,7 @@ def s3_overwrite_and_failed_runs():
     args = ["diff", "--left", s3_uri("o/l"), "--right", s3_uri("o/r"), "-o", s3_uri("o/out")] + s3_args()
     run(args, expect_exit=1)
     first = listing(s3_uri("o/out"))
-    check("layout", "_SUCCESS" in first and any(f.startswith("diff/part-") for f in first), str(first))
+    check("layout", "_SUCCESS" in first and any(f.startswith("data/part-") for f in first), str(first))
     run(args, expect_exit=2)                                    # exists, no --overwrite
     check("untouched", listing(s3_uri("o/out")) == first, str(listing(s3_uri("o/out"))))
     put_bytes(s3_uri("o/out/marker"), b"old")
@@ -242,7 +242,8 @@ def hdfs_parquet_to_hdfs_atomic():
     check("no temp dirs left", siblings == ["l", "out", "r"], str(siblings))
     fs, path = split(hdfs_uri("p/out/summary.json"))
     with fs.open_input_stream(path) as f:
-        check("summary", json.loads(f.read())["diff_rows"] == s["diff_rows"], "")
+        j = json.loads(f.read())
+        check("summary", (j["inserts"], j["deletes"]) == (s["inserts"], s["deletes"]), "")
 
 
 @case("hdfs")

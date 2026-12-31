@@ -82,7 +82,7 @@ def write(t, path, fmt="parquet", parts=2):
             pq.write_table(s, os.path.join(path, f"f{i}.parquet"), row_group_size=max(1, step // 3))
 
 
-def read_delta(out, sub="delta"):
+def read_delta(out, sub="data"):
     p = os.path.join(out, sub)
     files = sorted(os.path.join(p, f) for f in os.listdir(p))
     if not files:
@@ -193,7 +193,7 @@ def got_keyed(out, key):
     if t is None:
         return res
     for r in t.to_pylist():
-        res[(r["_op"], tuple(norm(r[k]) for k in key), r["_changed"])] += r["_count"]
+        res[(r["fc_op"], tuple(norm(r[k]) for k in key), r["fc_changed"])] += r["fc_count"]
     return res
 
 
@@ -209,7 +209,7 @@ def rebuild_keyed(lt, delta, key):
     cols = lt.column_names
     on = " AND ".join(f"l.{k} IS NOT DISTINCT FROM c.{k}" for k in key)
     keep = con.execute(f"SELECT l.* FROM l ANTI JOIN c ON {on}").to_arrow_table()
-    add = con.execute(f"SELECT {', '.join(cols)} FROM c WHERE _op IN ('I', 'U')").to_arrow_table()
+    add = con.execute(f"SELECT {', '.join(cols)} FROM c WHERE fc_op IN ('I', 'U')").to_arrow_table()
     return pa.concat_tables([keep, add.cast(keep.schema)])
 
 
@@ -218,10 +218,10 @@ def rebuild_multiset(lt, delta, ident):
     base = multiset(lt, ident)
     for r in delta.to_pylist():
         k = tuple(norm(r[c]) for c in ident)
-        if r["_op"] == "I":
-            base[k] += r["_count"]
+        if r["fc_op"] == "I":
+            base[k] += r["fc_count"]
         else:
-            base[k] -= r["_count"]
+            base[k] -= r["fc_count"]
     return +base
 
 
@@ -241,16 +241,22 @@ def key_mode_matches_full_outer_join():
         write(rt, f"{root}/r", fmt, parts=3)
         out = f"{root}/out"
         args = ["delta", "--left", f"{root}/l", "--right", f"{root}/r", "--key", "id,k2", "--exclude", "etl_*,plat_*", "-o", out]
-        if seed == 3:
+        if seed == 3:  # and D rows with the old values (the default)
             args += ["--partitions", "4", "--spill-compression", "lz4", "-t", "2"]
+        else:
+            args += ["--key-only-deletes"]
         run(args, 1)
         exp = keyed_oracle(lt, rt, ["id", "k2"], CMP)
         got = got_keyed(out, ["id", "k2"])
         check("rows", got == exp, f"unexpected {list((got - exp).items())[:3]} missing {list((exp - got).items())[:3]}")
         delta = read_delta(out)
-        # tombstones: deletes carry only the key
-        dels = delta.filter(pa.compute.equal(delta["_op"], "D")).to_pylist()
-        check("tombstone", all(r["note"] is None and r["etl_time"] is None for r in dels), "delete has values")
+        dels = delta.filter(pa.compute.equal(delta["fc_op"], "D")).to_pylist()
+        check("fc_side", all(r["fc_side"] == ("left" if r["fc_op"] == "D" else "right") for r in delta.to_pylist()), "fc_side")
+        if seed == 3:  # D rows carry the old row
+            olds = multiset(lt, ["id", "k2"] + CMP)
+            check("old values", all(olds[tuple(norm(r[c]) for c in ["id", "k2"] + CMP)] > 0 for r in dels), "D row not in old")
+        else:  # tombstones: deletes carry only the key
+            check("tombstone", all(r["note"] is None and r["etl_time"] is None for r in dels), "delete has values")
         # rebuild the new snapshot
         rb = rebuild_keyed(lt, delta, ["id", "k2"])
         check("rebuild", multiset(rb, ["id", "k2"] + CMP) == multiset(rt, ["id", "k2"] + CMP), "rebuilt != new")
@@ -275,7 +281,7 @@ def delete_values_keeps_old_rows():
     write(rt, f"{root}/r")
     run(["delta", "--left", f"{root}/l", "--right", f"{root}/r", "--key", "id,k2", "--delete-values", "-o", f"{root}/out"], 1)
     delta = read_delta(f"{root}/out")
-    dels = Counter(tuple(norm(r[c]) for c in ALL) for r in delta.to_pylist() if r["_op"] == "D")
+    dels = Counter(tuple(norm(r[c]) for c in ALL) for r in delta.to_pylist() if r["fc_op"] == "D")
     con = duckdb.connect()
     con.register("l", lt)
     con.register("r", rt)
@@ -302,14 +308,17 @@ def no_key_all_columns_is_except_all():
     delta = read_delta(out)
     got = {"D": Counter(), "I": Counter()}
     for r in delta.to_pylist():
-        check("no updates", r["_op"] in ("I", "D") and r["_changed"] is None, r["_op"])
-        got[r["_op"]][tuple(norm(r[c]) for c in ALL)] += r["_count"]
+        check("no updates", r["fc_op"] in ("I", "D") and r["fc_changed"] is None, r["fc_op"])
+        got[r["fc_op"]][tuple(norm(r[c]) for c in ALL)] += r["fc_count"]
     check("deletes", got["D"] == exp_d, "D")
     check("inserts", got["I"] == exp_i, "I")
     check("rebuild", rebuild_multiset(lt, delta, ALL) == multiset(rt, ALL), "rebuilt != new")
     rep = json.load(open(f"{out}/report.json"))
     check("mode", rep["mode"] == "identity" and rep["updates"] == 0, rep["mode"])
-    check("dups", rep["key_quality"]["duplicate_keys"]["left"] >= 20, rep["key_quality"])
+    # without a key the multiset engine runs, which does not count repeated rows
+    check("dups", rep["key_quality"]["duplicate_keys"] is None, rep["key_quality"])
+    s = json.load(open(f"{out}/summary.json"))
+    check("engine", s["engine"] == "multiset" and s["duplicate_rows"] is None, s["engine"])
 
 
 @case
@@ -334,10 +343,10 @@ def no_key_with_excluded_columns():
     rows_r = {tuple(norm(r[c]) for c in ALL) for r in rt.to_pylist()}
     rows_l = {tuple(norm(r[c]) for c in ALL) for r in lt.to_pylist()}
     for r in delta.to_pylist():
-        got[r["_op"]][tuple(norm(r[c]) for c in ident)] += r["_count"]
+        got[r["fc_op"]][tuple(norm(r[c]) for c in ident)] += r["fc_count"]
         full = tuple(norm(r[c]) for c in ALL)
         # carried values come from a real row of that side
-        check("carried", full in (rows_r if r["_op"] == "I" else rows_l), f"{r['_op']} row with made-up carried values")
+        check("carried", full in (rows_r if r["fc_op"] == "I" else rows_l), f"{r['fc_op']} row with made-up carried values")
     check("deletes", got["D"] == exp_d, "D")
     check("inserts", got["I"] == exp_i, "I")
     check("rebuild", rebuild_multiset(lt, delta, ident) == multiset(rt, ident), "rebuilt != new")
@@ -447,16 +456,16 @@ def hive3_compat_output():
          "--compat", "hive3", "--delete-values"], 1)
     run(["delta", "--left", f"{root}/l", "--right", f"{root}/r", "-o", f"{root}/plain2", "--key", "id",
          "--delete-values"], 1)
-    files = sorted(os.listdir(f"{root}/hive/delta"))
+    files = sorted(os.listdir(f"{root}/hive/data"))
     check("files", len(files) > 0)
     for f in files:
-        pf = pq.ParquetFile(f"{root}/hive/delta/{f}")
+        pf = pq.ParquetFile(f"{root}/hive/data/{f}")
         md = pf.metadata
         check("codec", all(md.row_group(0).column(i).compression == "SNAPPY" for i in range(md.num_columns)), f)
         check("int96", pf.schema.column(pf.schema.names.index("ts")).physical_type == "INT96", f)
         check("tz", (md.metadata or {}).get(b"writer.time.zone") == b"UTC", f)
     def rows(sub):
-        p = f"{root}/{sub}/delta"
+        p = f"{root}/{sub}/data"
         t = pa.concat_tables([pq.read_table(os.path.join(p, f), coerce_int96_timestamp_unit="us")
                               for f in sorted(os.listdir(p))])
         t = t.replace_schema_metadata(None)
@@ -465,9 +474,78 @@ def hive3_compat_output():
     s = json.load(open(f"{root}/hive/summary.json"))
     check("summary", s["options"]["compat"] == "hive3" and s["options"]["compression"] == "snappy", str(s["options"]))
     sql = open(f"{root}/hive/create_table.sql").read()
-    check("create_table.sql", "CREATE EXTERNAL TABLE IF NOT EXISTS hive (\n  `_op` STRING,\n  `_count` BIGINT,\n"
-          "  `_changed` STRING,\n  `id` BIGINT," in sql and "`price` DECIMAL(12,2)" in sql and "`ts` TIMESTAMP" in sql
-          and f"LOCATION '{root}/hive/delta';" in sql and "Hive 3" not in sql, sql)
+    check("create_table.sql", "CREATE EXTERNAL TABLE IF NOT EXISTS hive (\n  `id` BIGINT," in sql
+          and "  `fc_op` STRING,\n  `fc_side` STRING,\n  `fc_count` BIGINT,\n  `fc_changed` STRING\n)" in sql and "`price` DECIMAL(12,2)" in sql and "`ts` TIMESTAMP" in sql
+          and f"LOCATION '{root}/hive/data';" in sql and "Hive 3" not in sql, sql)
+
+
+@case
+def result_table_stats_and_hive():
+    """The example of the docs: source columns + fc_* markers, with and without a key; the stats
+    table; create_table.sql with a partition; --beeline runs it (a stand-in beeline here)."""
+    D = decimal.Decimal
+    root = d("unified")
+    old = pa.table({"id": pa.array([1, 2, 3, 3], pa.int64()), "name": ["张三", "李四", "王五", "王五"],
+                    "amount": pa.array([D("100.00"), D("200.00"), D("300.00"), D("300.00")], pa.decimal128(10, 2))})
+    new = pa.table({"id": pa.array([1, 2, 4], pa.int64()), "name": ["张三", "李四", "赵六"],
+                    "amount": pa.array([D("100.00"), D("250.00"), D("400.00")], pa.decimal128(10, 2))})
+    write(old, f"{root}/l", parts=1)
+    write(new, f"{root}/r", parts=1)
+    rows = lambda out: sorted((r["id"], r["name"], str(r["amount"]), r["fc_op"], r["fc_side"], r["fc_count"], r["fc_changed"])
+                              for r in read_delta(out).to_pylist())
+    out = f"{root}/rows"
+    run(["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", out], 1)
+    check("columns", read_delta(out).column_names == ["id", "name", "amount", "fc_op", "fc_side", "fc_count", "fc_changed"],
+          str(read_delta(out).column_names))
+    check("no key", rows(out) == [(2, "李四", "200.00", "D", "left", 1, None), (2, "李四", "250.00", "I", "right", 1, None),
+                                  (3, "王五", "300.00", "D", "left", 2, None), (4, "赵六", "400.00", "I", "right", 1, None)],
+          str(rows(out)))
+    out = f"{root}/key"
+    run(["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", out, "--key", "id", "--on-duplicate", "multiset"], 1)
+    check("key", rows(out) == [(2, "李四", "250.00", "U", "right", 1, "amount"), (3, "王五", "300.00", "D", "left", 1, None),
+                               (3, "王五", "300.00", "D", "left", 1, None), (4, "赵六", "400.00", "I", "right", 1, None)],
+          str(rows(out)))
+    st = pq.read_table(f"{out}/stats").to_pylist()
+    check("stats", len(st) == 1, str(st))
+    st = st[0]
+    check("stats", (st["match_by"], st["key_columns"], st["left_rows"], st["right_rows"], st["inserts"], st["updates"],
+                    st["deletes"], st["unchanged"], st["changed_columns"], st["exit_code"])
+          == ("key", "id", 4, 3, 1, 1, 2, 1, "amount=1", 1), str(st))
+    # the same through the old command name
+    run(["delta", "--left", f"{root}/l", "--right", f"{root}/r", "-o", f"{root}/alias", "--key", "id",
+         "--on-duplicate", "multiset"], 1)
+    check("alias", rows(f"{root}/alias") == rows(out), "delta differs from diff")
+    # partitioned tables and beeline
+    bindir = d("unified_bin")
+    fake = os.path.join(bindir, "beeline")
+    with open(fake, "w") as f:
+        f.write('#!/bin/sh\necho "$@" > "$0.args"\nwhile [ $# -gt 0 ]; do [ "$1" = -f ] && cp "$2" "$0.sql"; shift; done\n'
+                'exit ${FAKE_EXIT:-0}\n')
+    os.chmod(fake, 0o755)
+    out = f"{root}/orders_diff/dt=20261231"
+    base = ["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", out, "--key", "id", "--on-duplicate", "multiset",
+            "--hive-partition", "dt=20261231", "--beeline", "jdbc:hive2://hs2:10000/audit", "--beeline-bin", fake,
+            "--beeline-user", "etl"]
+    run(base, 1)
+    args = open(fake + ".args").read().split()
+    check("beeline args", args[:4] == ["-u", "jdbc:hive2://hs2:10000/audit", "-n", "etl"] and args[4] == "-f", str(args))
+    sql = open(fake + ".sql").read()
+    check("beeline sql", sql == open(f"{out}/create_table.sql").read(), "beeline got other statements")
+    for t, sub in [("orders_diff", "data"), ("orders_diff_stats", "stats")]:
+        check("ddl", f"CREATE EXTERNAL TABLE IF NOT EXISTS {t} (" in sql
+              and f"ALTER TABLE {t} DROP IF EXISTS PARTITION (`dt`='20261231');" in sql
+              and f"ALTER TABLE {t} ADD PARTITION (`dt`='20261231') LOCATION '{out}/{sub}';" in sql, sql)
+    check("ddl", sql.count("PARTITIONED BY (`dt` STRING)") == 2, sql)
+    env = dict(os.environ, FAKE_EXIT="3")
+    p = subprocess.run([BIN] + base + ["--overwrite"], capture_output=True, text=True, env=env)
+    check("beeline fails", p.returncode == 2 and "by hand" in p.stderr and os.path.exists(f"{out}/_SUCCESS"), p.stderr)
+    # names that clash
+    p = run(["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", f"{root}/bad", "--hive-partition", "id=1"], 2)
+    check("partition clash", "partition column" in p.stderr, p.stderr)
+    clash = old.rename_columns(["id", "fc_op", "amount"])
+    write(clash, f"{root}/cl", parts=1)
+    p = run(["diff", "--left", f"{root}/cl", "--right", f"{root}/cl", "-o", f"{root}/bad2"], 2)
+    check("reserved name", "fc_op" in p.stderr and "--rename" in p.stderr, p.stderr)
 
 
 def main():

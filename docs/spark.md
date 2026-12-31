@@ -78,7 +78,7 @@ Dataset<Row> NkDelta.delta(Dataset<Row> left, Dataset<Row> right, String[] key, 
 | `onDuplicate` | `fail`（默认，`null` 也是）、`separate`、`multiset`。`separate` 时重复主键的行以 `_op` = `XL`（旧的一边）或 `XR`（新的一边）出现在结果里 |
 | `deleteValues` | 有主键时 D 行是否带旧值；五参数版本是 `false`（只有主键列有值） |
 
-返回的列和 `fastcmp delta` 的 `delta/` 相同：`_op`、`_count`、`_changed`，后面是表的列。见[输出格式](output.md#delta-的输出)。
+返回的列是 `_op`、`_count`、`_changed`，后面是表的列。这是 fastcmp 0.2 的布局；fastcmp 0.3 的结果表改成了源表的列在前、`fc_op`、`fc_side`、`fc_count`、`fc_changed` 在后，Spark 接口还没有跟着改。
 
 ```python
 def arr(xs):

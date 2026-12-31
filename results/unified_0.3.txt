@@ -1,0 +1,15 @@
+fastcmp 0.3.0: one diff command (delta = the same), result table = source columns + fc_op, fc_side,
+fc_count, fc_changed; stats/ table; create_table.sql with --hive-partition; --beeline. 2026-12-31.
+Machine: 4 cores, Arrow 26.0.1 (pyarrow wheel), g++-14 Release.
+
+5M rows x 20 value columns (bench/gen_snapshots.py --rows 5000000 --cols 20; 910 MB Parquet), two runs:
+  0.1.0 release package, diff (no key)          11.3 s / 9.3 s
+  0.3.0 diff, no key (multiset engine)           9.6 s / 9.8 s   5,000,000 D + 4,999,931 I (etl_time differs on every row)
+  0.3.0 diff --key id --exclude etl_time,plat_dt 6.4 s / 7.2 s   100,000 I, 1,959,448 U, 100,069 D, 2,940,483 unchanged
+  counts equal the generator's expected.json.
+Hive 3.1.3 (hive-exec, Java 8 for the vectorized reader and HiveParse):
+  create_table.sql with and without --hive-partition, with --on-duplicate separate, ORC and Parquet:
+  every statement parses (CREATE / ALTER TABLE SET LOCATION / DROP IF EXISTS PARTITION / ADD PARTITION);
+  data/ and stats/ read with exactly the statement's columns and types, row mode and vectorized.
+beeline: checked with a stand-in script (arguments, the statements, exit status 2 with complete output
+when beeline fails); not run against a real HiveServer2.

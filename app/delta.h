@@ -26,6 +26,7 @@ struct DeltaResult {
   std::string group_label;
   uint64_t out_files = 0, out_bytes = 0, out_rows = 0;
   uint64_t dup_files = 0, dup_rows = 0;
+  bool duplicates_counted = true;  // false: the multiset engine ran, dup_keys / dup_rows unknown
   std::vector<std::string> dictionary_off;
   int partitions = 0, threads = 0;
   double seconds_scan = 0, seconds_finish = 0;
@@ -36,6 +37,9 @@ struct DeltaResult {
 // dup_dir: duplicate-key rows under on_duplicate: separate (nullptr: not written).
 DeltaResult run_delta(const Config& cfg, const Plan& plan, const Dataset& left, const Dataset& right,
                       const std::string& spill_dir, const Location* data_dir, const Location* dup_dir);
+
+// Rows of duplicated keys (on_duplicate: separate): the plan's columns, then fc_side.
+std::shared_ptr<arrow::Schema> duplicates_schema(const Plan& plan);
 
 // Report input for a finished run.
 nkdiff::ReportInput report_input(const Config& cfg, const DeltaResult& r, const Dataset& left, const Dataset& right,

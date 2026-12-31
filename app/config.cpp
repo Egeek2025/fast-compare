@@ -132,8 +132,24 @@ std::vector<TableJob> load_tables(const std::string& path, const Config& base) {
 
 void load_yaml(const std::string& path, Config& cfg) {
   YAML::Node root = YAML::LoadFile(path);
+  load_delta(root["diff"], cfg);
   load_delta(root["delta"], cfg);
   load_delta(root["analyze"], cfg);
+  if (const auto h = root["hive"]) {
+    if (h["table"]) cfg.table = h["table"].as<std::string>();
+    if (const auto p = h["partition"]) {
+      if (p.IsMap()) {
+        cfg.hive_partition.clear();
+        for (const auto& kv : p) cfg.hive_partition.emplace_back(kv.first.as<std::string>(), kv.second.as<std::string>());
+      } else {
+        cfg.hive_partition = parse_partition(p.as<std::string>());
+      }
+    }
+    if (h["beeline"]) cfg.beeline_url = h["beeline"].as<std::string>();
+    if (h["beeline_bin"]) cfg.beeline_bin = h["beeline_bin"].as<std::string>();
+    if (h["user"]) cfg.beeline_user = h["user"].as<std::string>();
+    if (h["password_file"]) cfg.beeline_password_file = h["password_file"].as<std::string>();
+  }
   if (const auto c = root["columns"]) {
     if (c["key"]) cfg.key = c["key"].as<std::vector<std::string>>();
     if (c["exclude"]) cfg.exclude = c["exclude"].as<std::vector<std::string>>();
@@ -204,6 +220,17 @@ void load_yaml(const std::string& path, Config& cfg) {
       if (d["on"]) cfg.dictionary_on = d["on"].as<std::vector<std::string>>();
     }
   }
+}
+
+std::vector<std::pair<std::string, std::string>> parse_partition(const std::string& s) {
+  std::vector<std::pair<std::string, std::string>> out;
+  for (const auto& part : split_list(s)) {
+    const auto eq = part.find('=');
+    if (eq == std::string::npos || eq == 0)
+      throw std::invalid_argument("partition must be column=value[,column=value]: " + s);
+    out.emplace_back(part.substr(0, eq), part.substr(eq + 1));
+  }
+  return out;
 }
 
 }  // namespace fastcmp

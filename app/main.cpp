@@ -10,8 +10,13 @@
 #endif
 #include <arrow/filesystem/api.h>
 #include <nlohmann/json.hpp>
+#include <parquet/properties.h>
+#include <spawn.h>
 #include <sys/statvfs.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+#include <cstring>
 
 #include <chrono>
 #include <filesystem>
@@ -31,10 +36,11 @@
 #include "storage.h"
 
 namespace fs = std::filesystem;
+extern char** environ;
 using fastcmp::Config;
 
 #ifndef FASTCMP_VERSION
-#define FASTCMP_VERSION "0.2.1"
+#define FASTCMP_VERSION "0.3.0"
 #endif
 static const char* kVersion = FASTCMP_VERSION;
 
@@ -114,7 +120,9 @@ struct Cli {
   bool no_csv_text = false, no_disk_check = false;
   // delta / analyze
   std::string key, exclude, on_duplicate, group_by, table;
-  bool delete_values = false;
+  bool delete_values = false, key_only_deletes = false;
+  // hive
+  std::string hive_partition, beeline, beeline_bin, beeline_user, beeline_password_file;
   int ckpt1 = -1, ckpt2 = -1, years = -1;
   double max_read = -1;
 };
@@ -201,6 +209,12 @@ void apply(const Cli& o, Config& cfg) {
   if (!o.group_by.empty()) cfg.group_by = o.group_by;
   if (!o.table.empty()) cfg.table = o.table;
   if (o.delete_values) cfg.delete_values = true;
+  if (o.key_only_deletes) cfg.delete_values = false;
+  if (!o.hive_partition.empty()) cfg.hive_partition = fastcmp::parse_partition(o.hive_partition);
+  if (!o.beeline.empty()) cfg.beeline_url = o.beeline;
+  if (!o.beeline_bin.empty()) cfg.beeline_bin = o.beeline_bin;
+  if (!o.beeline_user.empty()) cfg.beeline_user = o.beeline_user;
+  if (!o.beeline_password_file.empty()) cfg.beeline_password_file = o.beeline_password_file;
   if (o.ckpt1 > 0) cfg.checkpoint_days_year1 = o.ckpt1;
   if (o.ckpt2 > 0) cfg.checkpoint_days_later = o.ckpt2;
   if (o.years > 0) cfg.retention_years = o.years;
@@ -226,111 +240,9 @@ int cmd_schema(const Config& cfg) {
 // rename: files are written straight under <out>/ and _SUCCESS goes last; with
 // --overwrite the old _SUCCESS and then the old files are deleted first. Either
 // way a failed run leaves nothing of its own behind.
-int cmd_diff(const Config& cfg) {
-  if (cfg.out.empty()) throw std::invalid_argument("--out is required");
-  const auto started = iso_now();
-  const auto t0 = std::chrono::steady_clock::now();
-  auto left = fastcmp::Dataset::Open(cfg.left, cfg.storage, "left");
-  auto right = fastcmp::Dataset::Open(cfg.right, cfg.storage, "right");
-  auto plan = fastcmp::build_plan(cfg, *left, *right);
-
-  const fastcmp::Location out = fastcmp::resolve(cfg.out, cfg.storage);
-  bool out_non_empty = false;
-  const auto out_kind = kind(out, out.path, &out_non_empty);
-  if (out_kind == arrow::fs::FileType::File) throw std::invalid_argument("output " + out.uri() + " is a file");
-  const bool out_exists = out_kind == arrow::fs::FileType::Directory;
-  if (out_non_empty && !cfg.overwrite)
-    throw std::invalid_argument("output " + out.uri() + " exists and is not empty (use --overwrite)");
-  const std::string id = run_id();
-  const bool staged = out.atomic_rename();
-  const std::string stage = staged ? out.path + ".tmp-" + id : out.path;
-
-  // Spill files are always local: next to a local output, else in the system temp directory.
-  fs::path spill;
-  if (!cfg.spill_dir.empty()) spill = fs::path(cfg.spill_dir) / ("fastcmp-" + id);
-  else if (out.local()) spill = fs::path(stage) / "_spill";
-  else spill = fs::temp_directory_path() / ("fastcmp-" + id);
-
-  bool wrote = false;  // something of ours exists at `stage`
-  try {
-    if (!staged && out_non_empty) {
-      bool marker = false;
-      if (kind(out, out.path + "/_SUCCESS", &marker) == arrow::fs::FileType::File)
-        ok(out.fs->DeleteFile(out.path + "/_SUCCESS"), "delete old " + out.uri() + "/_SUCCESS");
-      ok(out.fs->DeleteDirContents(out.path), "delete old " + out.uri());
-    }
-    wrote = true;
-    ok(out.fs->CreateDir(stage + "/diff"), "create " + out.uri(stage));
-    fs::create_directories(spill);
-
-    // LZ4 spill files are about half the size (measured ratio 2.0 on mixed columns).
-    const int64_t need = fastcmp::estimate_spill_bytes(*left, *right) / (cfg.spill_compression == "lz4" ? 2 : 1);
-    const int64_t avail = free_bytes(spill);
-    if (cfg.check_disk && avail >= 0) {
-      if (avail < need / 2)
-        throw std::runtime_error("not enough disk for spill files in " + spill.string() + ": about " +
-                                 std::to_string(need >> 20) + " MB may be needed, " + std::to_string(avail >> 20) +
-                                 " MB free (set engine.spill_dir, or --no-disk-check)");
-      if (avail < need)
-        std::cerr << "warning: spill may need up to " << (need >> 20) << " MB, " << (avail >> 20) << " MB free\n";
-    }
-
-    auto res = fastcmp::run_diff(cfg, plan, *left, *right, spill.string(), out.at(stage + "/diff"));
-    fs::remove_all(spill);
-    const bool differ = res.diff_rows[0] + res.diff_rows[1] > 0;
-    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-
-    nlohmann::json summary = res.to_json();
-    summary["version"] = kVersion;
-    summary["run_id"] = id;
-    summary["started_at"] = started;
-    summary["finished_at"] = iso_now();
-    summary["seconds_total"] = secs;
-    summary["identical"] = !differ;
-    summary["exit_code"] = differ ? 1 : 0;
-    summary["left"] = {{"uri", cfg.left.uri}, {"format", fastcmp::format_name(left->format())}, {"files", files_json(*left)}};
-    summary["right"] = {{"uri", cfg.right.uri}, {"format", fastcmp::format_name(right->format())}, {"files", files_json(*right)}};
-    summary["output"]["uri"] = out.uri();
-    summary["options"] = {{"compare", cfg.compare}, {"ignore", cfg.ignore}, {"case_insensitive", cfg.case_insensitive},
-                          {"match_by", cfg.match_by}, {"trim_strings", cfg.trim_strings},
-                          {"empty_as_null", cfg.empty_as_null}, {"format", cfg.out_format}, {"compression", cfg.compression}, {"compat", cfg.compat}, {"spill_compression", cfg.spill_compression}, {"dictionary_auto", cfg.dictionary_auto},
-                          {"memory_limit", cfg.memory_limit}};
-    summary["columns_skipped"] = plan.skipped;
-    write_json(out, stage + "/summary.json", summary);
-    write_json(out, stage + "/schema.json", plan.to_json());
-    write_text(out, stage + "/create_table.sql",
-               fastcmp::hive_create_table(cfg, fastcmp::hive_table_name(cfg, out.uri()), plan.out_schema->fields(),
-                                          out.uri() + "/diff", kVersion));
-    write_text(out, stage + "/_SUCCESS", "");
-
-    if (staged) {
-      std::string old;
-      if (out_exists) {
-        old = out.path + ".old-" + id;
-        ok(out.fs->Move(out.path, old), "move old " + out.uri() + " aside");
-      }
-      ok(out.fs->Move(stage, out.path), "rename " + out.uri(stage) + " to " + out.uri());
-      if (!old.empty()) ok(out.fs->DeleteDir(old), "delete " + out.uri(old));
-    }
-
-    std::cout << (differ ? "different" : "identical") << ": left " << res.rows[0] << " rows, right " << res.rows[1]
-              << " rows; left has " << res.diff_rows[0] << " extra rows (" << res.diff_distinct[0]
-              << " distinct), right has " << res.diff_rows[1] << " extra rows (" << res.diff_distinct[1]
-              << " distinct)\n"
-              << "output: " << out.uri() << "  (" << secs << " s)\n";
-    return differ ? 1 : 0;
-  } catch (...) {
-    std::error_code ec;
-    fs::remove_all(spill, ec);
-    if (wrote) (void)out.fs->DeleteDir(stage);
-    throw;
-  }
-}
-
-// Output directory handling shared by delta and analyze, same contract as cmd_diff:
-// staged and renamed into place on local disk and HDFS; on S3 written in place with
-// _SUCCESS last. body(out, stage, spill) writes everything under `stage`.
-void with_output(const Config& cfg, const std::function<void(const fastcmp::Location&, const std::string&, const fs::path&)>& body) {
+// body(out, stage, spill, id) writes everything under `stage`.
+using OutputBody = std::function<void(const fastcmp::Location&, const std::string&, const fs::path&, const std::string&)>;
+void with_output(const Config& cfg, const OutputBody& body) {
   const fastcmp::Location out = fastcmp::resolve(cfg.out, cfg.storage);
   bool out_non_empty = false;
   const auto out_kind = kind(out, out.path, &out_non_empty);
@@ -356,7 +268,7 @@ void with_output(const Config& cfg, const std::function<void(const fastcmp::Loca
     wrote = true;
     ok(out.fs->CreateDir(stage), "create " + out.uri(stage));
     fs::create_directories(spill);
-    body(out, stage, spill);
+    body(out, stage, spill, id);
     fs::remove_all(spill);
     write_text(out, stage + "/_SUCCESS", "");
     if (staged) {
@@ -393,30 +305,188 @@ void print_counts(const fastcmp::DeltaResult& r) {
   std::cout << "\n";
 }
 
-// fastcmp delta: writes the change rows (and the report) of one snapshot pair.
-int cmd_delta(const Config& cfg) {
+// The run's statistics as one row (stats/part-00000.*), the table <name>_stats.
+std::shared_ptr<arrow::Table> stats_table(const Config& cfg, const fastcmp::DeltaResult& r, const std::string& id,
+                                          const std::string& started, const std::string& finished,
+                                          const std::string& out_uri, double secs, int exit_code) {
+  const auto& st = r.stats;
+  const bool keyed = r.layout && !r.layout->identity_mode();
+  std::string changed;
+  if (keyed) {
+    const auto& names = r.layout->sub[1].names;
+    for (size_t i = 0; i < names.size() && i < st.col_changed.size(); ++i)
+      if (st.col_changed[i]) changed += (changed.empty() ? "" : ",") + names[i] + "=" + std::to_string(st.col_changed[i]);
+  }
+  std::string keys;
+  if (keyed)
+    for (const auto& k : r.layout->sub[0].names) keys += (keys.empty() ? "" : ",") + k;
+  arrow::FieldVector f;
+  std::vector<std::shared_ptr<arrow::Array>> a;
+  auto str = [&](const char* name, const std::string* v) {
+    arrow::StringBuilder b;
+    ok(v ? b.Append(*v) : b.AppendNull(), "append");
+    f.push_back(arrow::field(name, arrow::utf8()));
+    a.push_back(ok(b.Finish(), "finish"));
+  };
+  auto i64 = [&](const char* name, const uint64_t* v) {
+    arrow::Int64Builder b;
+    ok(v ? b.Append(static_cast<int64_t>(*v)) : b.AppendNull(), "append");
+    f.push_back(arrow::field(name, arrow::int64()));
+    a.push_back(ok(b.Finish(), "finish"));
+  };
+  const std::string version = kVersion, mode = keyed ? "key" : "row";
+  str("run_id", &id);
+  str("started_at", &started);
+  str("finished_at", &finished);
+  str("fastcmp_version", &version);
+  str("left_uri", &cfg.left.uri);
+  str("right_uri", &cfg.right.uri);
+  str("output_uri", &out_uri);
+  str("match_by", &mode);
+  str("key_columns", keyed ? &keys : nullptr);
+  i64("left_rows", &st.rows_in[0]);
+  i64("right_rows", &st.rows_in[1]);
+  i64("inserts", &st.inserts);
+  i64("updates", &st.updates);
+  i64("deletes", &st.deletes);
+  i64("unchanged", &st.unchanged);
+  i64("insert_distinct", &st.insert_distinct);
+  i64("delete_distinct", &st.delete_distinct);
+  i64("duplicate_rows_left", r.duplicates_counted ? &st.dup_rows[0] : nullptr);
+  i64("duplicate_rows_right", r.duplicates_counted ? &st.dup_rows[1] : nullptr);
+  str("changed_columns", keyed ? &changed : nullptr);
+  {
+    arrow::DoubleBuilder b;
+    ok(b.Append(secs), "append");
+    f.push_back(arrow::field("seconds", arrow::float64()));
+    a.push_back(ok(b.Finish(), "finish"));
+    arrow::Int32Builder e;
+    ok(e.Append(exit_code), "append");
+    f.push_back(arrow::field("exit_code", arrow::int32()));
+    a.push_back(ok(e.Finish(), "finish"));
+  }
+  return arrow::Table::Make(arrow::schema(f), a, 1);
+}
+
+void write_table_file(const Config& cfg, const fastcmp::Location& loc, const std::string& path,
+                      const std::shared_ptr<arrow::Table>& t) {
+  auto file = ok(loc.fs->OpenOutputStream(path), "create " + loc.uri(path));
+  auto props = parquet::WriterProperties::Builder().compression(fastcmp::codec_of(cfg.compression))->build();
+  auto aprops = parquet::ArrowWriterProperties::Builder().store_schema()->build();
+  fastcmp::write_output_file(cfg, file, t, props, aprops);
+  ok(file->Close(), "close " + loc.uri(path));
+}
+
+// Statistics of a run without a key (SpillDiff) in the form of a keyed run's.
+fastcmp::DeltaResult as_delta_result(const fastcmp::RunResult& rr, const fastcmp::Plan& plan) {
+  fastcmp::DeltaResult r;
+  auto& st = r.stats;
+  for (int s = 0; s < 2; ++s) st.rows_in[s] = rr.rows[s];
+  st.deletes = rr.diff_rows[0];
+  st.inserts = rr.diff_rows[1];
+  st.delete_distinct = rr.diff_distinct[0];
+  st.insert_distinct = rr.diff_distinct[1];
+  st.unchanged = rr.rows[0] - rr.diff_rows[0];
+  st.hash_collisions = rr.hash_collisions;
+  st.spill_bytes = rr.spill_bytes;
+  st.spill_raw_bytes = rr.spill_raw_bytes;
+  st.partitions = rr.partitions;
+  r.layout = std::make_shared<nkdiff::KeyedLayout>(
+      plan.nk_schema, std::vector<nkdiff::Role>(plan.nk_schema.types.size(), nkdiff::Role::Key));
+  r.duplicates_counted = false;  // the multiset engine cancels copies without counting repeats
+  r.out_files = rr.out_files;
+  r.out_bytes = rr.out_bytes;
+  r.out_rows = rr.diff_distinct[0] + rr.diff_distinct[1];
+  r.dictionary_off = rr.dictionary_off;
+  r.partitions = rr.partitions;
+  r.threads = rr.threads;
+  r.seconds_scan = rr.seconds_scan;
+  r.seconds_finish = rr.seconds_cancel_write;
+  return r;
+}
+
+// Runs beeline -u <url> -f <file> with the statements of create_table.sql.
+void run_beeline(const Config& cfg, const std::string& sql, const std::string& id) {
+  const fs::path file = fs::temp_directory_path() / ("fastcmp-" + id + "-create_table.sql");
+  {
+    std::ofstream f(file);
+    f << sql;
+    if (!f) throw std::runtime_error("cannot write " + file.string());
+  }
+  std::vector<std::string> args{cfg.beeline_bin, "-u", cfg.beeline_url};
+  if (!cfg.beeline_user.empty()) { args.push_back("-n"); args.push_back(cfg.beeline_user); }
+  if (!cfg.beeline_password_file.empty()) { args.push_back("-w"); args.push_back(cfg.beeline_password_file); }
+  args.push_back("-f");
+  args.push_back(file.string());
+  std::vector<char*> argv;
+  for (auto& x : args) argv.push_back(x.data());
+  argv.push_back(nullptr);
+  std::cout << "creating Hive tables: " << cfg.beeline_bin << " -u " << cfg.beeline_url << " -f create_table.sql" << std::endl;
+  pid_t pid = 0;
+  const int err = posix_spawnp(&pid, argv[0], nullptr, nullptr, argv.data(), environ);
+  int status = 0;
+  if (err == 0) waitpid(pid, &status, 0);
+  std::error_code ec;
+  fs::remove(file, ec);
+  if (err != 0) throw std::runtime_error("cannot run " + cfg.beeline_bin + ": " + std::strerror(err));
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+    throw std::runtime_error(cfg.beeline_bin + " failed (exit " + std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1) + ")");
+}
+
+// fastcmp diff (also called delta): compares two datasets and writes the result table.
+// With a key (--key) rows are matched by key: I, U (with the changed columns), D. Without
+// one the whole row is the identity: the multiset difference as I and D with a count.
+int cmd_compare(const Config& cfg) {
   if (cfg.out.empty()) throw std::invalid_argument("--out is required");
   const auto started = iso_now();
   const auto t0 = std::chrono::steady_clock::now();
   auto left = fastcmp::Dataset::Open(cfg.left, cfg.storage, "left");
   auto right = fastcmp::Dataset::Open(cfg.right, cfg.storage, "right");
   auto plan = fastcmp::build_plan(cfg, *left, *right);
+  fastcmp::check_output(cfg);
+  fastcmp::check_partition(cfg, plan);
+  // Without a key, excluded columns or groups, the multiset engine (SpillDiff) does it faster.
+  const bool multiset = cfg.key.empty() && cfg.exclude.empty() && cfg.group_by.empty();
   fastcmp::DeltaResult res;
-  std::string out_uri;
-  with_output(cfg, [&](const fastcmp::Location& out, const std::string& stage, const fs::path& spill) {
+  std::string out_uri, sql, run;
+  bool differ = false;
+  double secs = 0;
+  with_output(cfg, [&](const fastcmp::Location& out, const std::string& stage, const fs::path& spill, const std::string& id) {
     out_uri = out.uri();
-    ok(out.fs->CreateDir(stage + "/delta"), "create " + out.uri(stage + "/delta"));
-    const bool sep = cfg.on_duplicate == "separate";
+    run = id;
+    const int64_t need = fastcmp::estimate_spill_bytes(*left, *right) / (cfg.spill_compression == "lz4" ? 2 : 1);
+    const int64_t avail = free_bytes(spill);
+    if (cfg.check_disk && avail >= 0) {
+      if (avail < need / 2)
+        throw std::runtime_error("not enough disk for spill files in " + spill.string() + ": about " +
+                                 std::to_string(need >> 20) + " MB may be needed, " + std::to_string(avail >> 20) +
+                                 " MB free (set engine.spill_dir, or --no-disk-check)");
+      if (avail < need)
+        std::cerr << "warning: spill may need up to " << (need >> 20) << " MB, " << (avail >> 20) << " MB free\n";
+    }
+    ok(out.fs->CreateDir(stage + "/data"), "create " + out.uri(stage + "/data"));
+    const bool sep = !multiset && !cfg.key.empty() && cfg.on_duplicate == "separate";
     if (sep) ok(out.fs->CreateDir(stage + "/duplicates"), "create " + out.uri(stage + "/duplicates"));
-    const auto data = out.at(stage + "/delta");
-    const auto dups = out.at(stage + "/duplicates");
-    res = fastcmp::run_delta(cfg, plan, *left, *right, spill.string(), &data, sep ? &dups : nullptr);
-    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (multiset) {
+      res = as_delta_result(fastcmp::run_diff(cfg, plan, *left, *right, spill.string(), out.at(stage + "/data")), plan);
+    } else {
+      const auto data = out.at(stage + "/data");
+      const auto dups = out.at(stage + "/duplicates");
+      res = fastcmp::run_delta(cfg, plan, *left, *right, spill.string(), &data, sep ? &dups : nullptr);
+    }
+    const auto& st = res.stats;
+    differ = st.inserts + st.updates + st.deletes + st.dup_separated_rows > 0;
+    secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const auto finished = iso_now();
     nlohmann::json summary = res.to_json();
     summary["version"] = kVersion;
+    summary["run_id"] = id;
     summary["started_at"] = started;
-    summary["finished_at"] = iso_now();
+    summary["finished_at"] = finished;
     summary["seconds_total"] = secs;
+    summary["identical"] = !differ;
+    summary["exit_code"] = differ ? 1 : 0;
+    summary["engine"] = multiset ? "multiset" : "keyed";
     summary["left"] = {{"uri", cfg.left.uri}, {"format", fastcmp::format_name(left->format())}, {"files", files_json(*left)}};
     summary["right"] = {{"uri", cfg.right.uri}, {"format", fastcmp::format_name(right->format())}, {"files", files_json(*right)}};
     summary["output"]["uri"] = out.uri();
@@ -424,27 +494,40 @@ int cmd_delta(const Config& cfg) {
     summary["columns_skipped"] = plan.skipped;
     write_json(out, stage + "/summary.json", summary);
     write_json(out, stage + "/schema.json", plan.to_json());
-    {
-      arrow::FieldVector f{arrow::field("_op", arrow::utf8()), arrow::field("_count", arrow::int64()),
-                           arrow::field("_changed", arrow::utf8())};
-      arrow::FieldVector fd{arrow::field("_side", arrow::utf8())};
-      for (int i = 2; i < plan.out_schema->num_fields(); ++i) {
-        f.push_back(plan.out_schema->field(i));
-        fd.push_back(plan.out_schema->field(i));
-      }
-      const std::string name = fastcmp::hive_table_name(cfg, out.uri());
-      std::string sql = fastcmp::hive_create_table(cfg, name, f, out.uri() + "/delta", kVersion);
-      if (sep) sql += "\n" + fastcmp::hive_create_table(cfg, name + "_duplicates", fd, out.uri() + "/duplicates", kVersion);
-      write_text(out, stage + "/create_table.sql", sql);
-    }
-    const auto in = fastcmp::report_input(cfg, res, *left, *right, secs);
-    write_text(out, stage + "/report.json", nkdiff::report_json(in, res.stats));
-    write_text(out, stage + "/report.md", nkdiff::report_markdown(in, res.stats));
+    auto in = fastcmp::report_input(cfg, res, *left, *right, secs);
+    write_text(out, stage + "/report.json", nkdiff::report_json(in, st));
+    write_text(out, stage + "/report.md", nkdiff::report_markdown(in, st));
+    ok(out.fs->CreateDir(stage + "/stats"), "create " + out.uri(stage + "/stats"));
+    write_table_file(cfg, out, stage + "/stats/part-00000" + fastcmp::output_ext(cfg),
+                     stats_table(cfg, res, id, started, finished, out.uri(), secs, differ ? 1 : 0));
+    const std::string name = fastcmp::hive_table_name(cfg, out.uri());
+    sql = fastcmp::hive_create_table(cfg, name, plan.out_schema->fields(), out.uri() + "/data", kVersion);
+    if (sep)
+      sql += "\n" + fastcmp::hive_create_table(cfg, name + "_duplicates", fastcmp::duplicates_schema(plan)->fields(),
+                                               out.uri() + "/duplicates", kVersion);
+    sql += "\n" + fastcmp::hive_create_table(
+                      cfg, name + "_stats",
+                      stats_table(cfg, res, id, started, finished, out.uri(), secs, 0)->schema()->fields(),
+                      out.uri() + "/stats", kVersion);
+    write_text(out, stage + "/create_table.sql", sql);
   });
-  print_counts(res);
-  std::cout << "output: " << out_uri << "\n";
-  const auto& s = res.stats;
-  return s.inserts + s.updates + s.deletes + s.dup_separated_rows > 0 ? 1 : 0;
+  const auto& st = res.stats;
+  std::cout << (differ ? "different" : "identical") << ": left " << st.rows_in[0] << " rows, right " << st.rows_in[1]
+            << " rows: " << st.inserts << " I, " << st.updates << " U, " << st.deletes << " D, " << st.unchanged
+            << " unchanged";
+  if (res.duplicates_counted && st.dup_keys[0] + st.dup_keys[1])
+    std::cout << "; duplicated " << (res.layout->identity_mode() ? "rows" : "keys") << ": left " << st.dup_keys[0]
+              << ", right " << st.dup_keys[1];
+  std::cout << "\noutput: " << out_uri << "  (" << secs << " s)\n";
+  if (!cfg.beeline_url.empty()) {
+    try {
+      run_beeline(cfg, sql, run);
+    } catch (const std::exception& e) {
+      throw std::runtime_error(std::string(e.what()) + "; the output is complete, run " + out_uri +
+                               "/create_table.sql by hand");
+    }
+  }
+  return differ ? 1 : 0;
 }
 
 // One table of analyze: every pair, the stats merged over the pairs.
@@ -548,7 +631,7 @@ int cmd_analyze(const Config& cfg, const std::string& config_path) {
     for (const auto& t : res) std::cout << nkdiff::report_markdown(table_input(t), t.merged) << "\n";
     return 0;
   }
-  with_output(cfg, [&](const fastcmp::Location& out, const std::string& stage, const fs::path& spill) {
+  with_output(cfg, [&](const fastcmp::Location& out, const std::string& stage, const fs::path& spill, const std::string&) {
     auto res = run_all(spill);
     nlohmann::json all = nlohmann::json::array();
     for (size_t i = 0; i < res.size(); ++i) {
@@ -603,58 +686,65 @@ int cmd_analyze(const Config& cfg, const std::string& config_path) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  CLI::App app{"fastcmp: multiset diff of two Parquet / ORC / CSV directories without a primary key"};
+  CLI::App app{"fastcmp: compare two Parquet / ORC / CSV datasets, with or without a key"};
   app.require_subcommand(1);
   Cli o;
-  auto* diff = app.add_subcommand("diff", "compare two datasets and write the differing rows as Parquet");
-  add_common(diff, o);
-  diff->add_option("-o,--out", o.out, "output directory");
-  diff->add_option("-t,--threads", o.threads, "worker threads (default: all cores)");
-  diff->add_option("--memory", o.memory, "memory budget, e.g. 8GB (sets the partition count)");
-  diff->add_option("--partitions", o.partitions, "spill partitions, a power of two (default: automatic)");
-  diff->add_option("--spill-dir", o.spill, "directory for temporary spill files (default: next to the output)");
-  diff->add_option("--compression", o.compression, "zstd | snappy | gzip | lz4 | none (default zstd; snappy with --compat hive3)");
-  diff->add_option("--table", o.table, "Hive table name for create_table.sql, e.g. audit.orders_diff (default: from the output path)");
-  diff->add_option("--format", o.out_format, "output file format: parquet | orc (default parquet)");
-  diff->add_option("--compat", o.compat,
-                   "none | hive3: write files that Hive 3.x reads (snappy; Parquet: INT96 timestamps, writer.time.zone=UTC)");
-  diff->add_option("--dictionary-off", o.dict_off, "output columns written without dictionary encoding, comma separated");
-  diff->add_option("--dictionary-on", o.dict_on, "output columns that always keep dictionary encoding, comma separated");
-  diff->add_flag("--no-auto-dictionary", o.no_auto_dict,
-                 "do not sample the output to turn dictionary encoding off for high-cardinality columns");
-  diff->add_option("--spill-compression", o.spill_compression,
-                   "none | lz4 (default none): lz4 halves spill files, costs ~2 core-seconds per GB spilled");
-  diff->add_flag("--overwrite", o.overwrite, "replace an existing output directory");
-  diff->add_flag("--no-disk-check", o.no_disk_check, "skip the free-space check for spill files");
-  auto add_delta = [&](CLI::App* c) {
-    c->add_option("--key", o.key, "primary key columns, comma separated (default: none, rows are identified by all compared columns)");
+  auto add_engine = [&](CLI::App* c) {
+    c->add_option("-t,--threads", o.threads, "worker threads (default: all cores)");
+    c->add_option("--memory", o.memory, "memory budget, e.g. 8GB (sets the partition count)");
+    c->add_option("--partitions", o.partitions, "spill partitions, a power of two (default: automatic)");
+    c->add_option("--spill-dir", o.spill, "directory for temporary spill files (default: next to the output)");
+    c->add_option("--spill-compression", o.spill_compression,
+                  "none | lz4 (default none): lz4 halves spill files, costs ~2 core-seconds per GB spilled");
+    c->add_flag("--overwrite", o.overwrite, "replace an existing output directory");
+    c->add_flag("--no-disk-check", o.no_disk_check, "skip the free-space check for spill files");
+  };
+  auto add_match = [&](CLI::App* c) {
+    c->add_option("--key", o.key, "key columns, comma separated: rows with the same key are the same row (I / U / D); "
+                                  "default: none, the whole row is the identity (I / D)");
     c->add_option("--exclude", o.exclude, "columns or patterns not compared but kept in the output, e.g. etl_time,plat_*");
     c->add_option("--on-duplicate", o.on_duplicate, "keys with several rows: fail | separate | multiset (default fail)");
     c->add_option("--group-by", o.group_by, "report counts per value of a column, e.g. create_time:month");
-    c->add_option("--table", o.table, "table name shown in the report");
+    c->add_option("--table", o.table, "table name: in the report and the Hive tables of create_table.sql, e.g. audit.orders_diff");
     c->add_option("--checkpoint-days", o.ckpt1, "report: days between checkpoints in year 1 (default 7)");
     c->add_option("--checkpoint-days-later", o.ckpt2, "report: days between checkpoints after year 1 (default 30)");
     c->add_option("--retention-years", o.years, "report: years kept (default 10)");
     c->add_option("--max-read", o.max_read, "report: most full snapshots one day's read may touch (default 4)");
-    c->add_option("-t,--threads", o.threads, "worker threads (default: all cores)");
-    c->add_option("--memory", o.memory, "memory budget, e.g. 8GB (sets the partition count)");
-    c->add_option("--partitions", o.partitions, "spill partitions, a power of two (default: automatic)");
-    c->add_option("--spill-dir", o.spill, "directory for temporary spill files");
-    c->add_option("--spill-compression", o.spill_compression, "none | lz4");
-    c->add_flag("--overwrite", o.overwrite, "replace an existing output directory");
-    c->add_flag("--no-disk-check", o.no_disk_check, "skip the free-space check for spill files");
   };
-  auto* delta = app.add_subcommand("delta", "change rows between two snapshots: inserts, updates (with changed columns), deletes");
+  auto add_result = [&](CLI::App* c) {
+    c->add_option("-o,--out", o.out, "output directory: data/, stats/, create_table.sql, report.md, summary.json, schema.json");
+    c->add_option("--format", o.out_format, "output file format: parquet | orc (default parquet)");
+    c->add_option("--compression", o.compression, "zstd | snappy | gzip | lz4 | none (default zstd; snappy with --compat hive3)");
+    c->add_option("--compat", o.compat,
+                  "none | hive3: write files that Hive 3.x reads (snappy; Parquet: INT96 timestamps, writer.time.zone=UTC)");
+    c->add_option("--dictionary-off", o.dict_off, "output columns written without dictionary encoding, comma separated");
+    c->add_option("--dictionary-on", o.dict_on, "output columns that always keep dictionary encoding, comma separated");
+    c->add_flag("--no-auto-dictionary", o.no_auto_dict,
+                "do not sample the output to turn dictionary encoding off for high-cardinality columns");
+    c->add_flag("--key-only-deletes", o.key_only_deletes, "with --key: D rows hold only the key columns (default: the old row)");
+    c->add_flag("--delete-values", o.delete_values, "D rows hold the old row (the default)");
+    c->add_option("--hive-partition", o.hive_partition,
+                  "create_table.sql: partitioned tables, this run as partition col=value[,col=value], e.g. dt=20261231");
+    c->add_option("--beeline", o.beeline, "run create_table.sql with beeline at this JDBC URL, e.g. jdbc:hive2://hs2:10000/audit");
+    c->add_option("--beeline-bin", o.beeline_bin, "beeline command (default: beeline)");
+    c->add_option("--beeline-user", o.beeline_user, "beeline -n user");
+    c->add_option("--beeline-password-file", o.beeline_password_file, "beeline -w: file holding the password");
+  };
+  auto* diff = app.add_subcommand(
+      "diff", "compare two datasets: the result table holds the source columns and fc_op (I/U/D), fc_side, fc_count, fc_changed");
+  add_common(diff, o);
+  add_match(diff);
+  add_engine(diff);
+  add_result(diff);
+  auto* delta = app.add_subcommand("delta", "the same as diff (its earlier name)");
   add_common(delta, o);
-  add_delta(delta);
-  delta->add_option("-o,--out", o.out, "output directory: delta/ (Parquet), report.md, report.json, summary.json");
-  delta->add_option("--compression", o.compression, "zstd | snappy | gzip | lz4 | none (default zstd; snappy with --compat hive3)");
-  delta->add_option("--format", o.out_format, "output file format: parquet | orc (default parquet)");
-  delta->add_option("--compat", o.compat, "none | hive3 (default none): hive3 writes files that Hive 3.x can read");
-  delta->add_flag("--delete-values", o.delete_values, "deletes keep the old row (default with a key: key-only tombstones)");
+  add_match(delta);
+  add_engine(delta);
+  add_result(delta);
   auto* analyze = app.add_subcommand("analyze", "analysis report: change rates, changed columns, key quality, storage estimate");
   add_common(analyze, o);
-  add_delta(analyze);
+  add_match(analyze);
+  add_engine(analyze);
   analyze->add_option("-o,--out", o.out, "output directory for report.md / report.json (default: print the report)");
   auto* schema = app.add_subcommand("schema", "show how the two sides' columns are matched and compared");
   add_common(schema, o);
@@ -678,9 +768,8 @@ int main(int argc, char** argv) {
     Config cfg;
     apply(o, cfg);
     const int rc = app.got_subcommand("schema")    ? cmd_schema(cfg)
-                   : app.got_subcommand("delta")   ? cmd_delta(cfg)
                    : app.got_subcommand("analyze") ? cmd_analyze(cfg, o.config)
-                                                   : cmd_diff(cfg);
+                                                   : cmd_compare(cfg);
     fastcmp::finalize_storage();
     return rc;
   } catch (const std::exception& e) {

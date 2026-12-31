@@ -38,7 +38,8 @@ struct Plan {
   // ("\N") that still mean NULL in string columns.
   std::vector<std::string> csv_string_null_tokens[2];
   nkdiff::Schema nk_schema;
-  std::shared_ptr<arrow::Schema> out_schema;  // _side, _count, then the compared columns (out types)
+  // The result table: the compared columns (out types), then marker_fields().
+  std::shared_ptr<arrow::Schema> out_schema;
 
   nlohmann::json to_json() const;
   // Source columns to read on one side, in plan order.
@@ -48,6 +49,14 @@ struct Plan {
 };
 
 Plan build_plan(const Config& cfg, const Dataset& left, const Dataset& right);
+
+// The columns fastcmp adds after the source columns of every result row:
+//   fc_op      I (only in the right / new side), D (only in the left / old side), U (key mode:
+//              same key, other values; the row holds the right side's values)
+//   fc_side    left | right: the side whose values the row holds (D: left, I and U: right)
+//   fc_count   copies of this row (above 1 only without a key, for rows that repeat)
+//   fc_changed U rows: the changed columns, comma separated; NULL otherwise
+arrow::FieldVector marker_fields();
 
 // Holds the converted arrays of one batch alive while the core library reads them.
 struct ConvertedBatch {

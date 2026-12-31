@@ -287,12 +287,17 @@ Plan build_plan(const Config& cfg, const Dataset& left, const Dataset& right) {
   }
   if (plan.cols.empty()) throw std::invalid_argument("no columns left to compare");
 
-  arrow::FieldVector fields{arrow::field("_side", arrow::utf8(), false), arrow::field("_count", arrow::int64(), false)};
+  arrow::FieldVector fields;
   for (auto& c : plan.cols) {
+    for (const char* reserved : {"fc_op", "fc_side", "fc_count", "fc_changed"})
+      if (lower(c.name) == reserved)
+        throw std::invalid_argument("column '" + c.name + "' has the name of a column fastcmp adds; rename it, e.g. --rename " +
+                                    c.name + "=" + c.name + "_src");
     plan.nk_schema.types.push_back(c.nk);
     plan.nk_schema.names.push_back(c.name);
     fields.push_back(arrow::field(c.name, c.out, true));
   }
+  for (auto& f : marker_fields()) fields.push_back(f);
   plan.out_schema = arrow::schema(fields);
   return plan;
 }
@@ -459,6 +464,11 @@ std::shared_ptr<arrow::Array> to_output(const ColumnPlan& col, const std::shared
   if (!r.ok())
     throw std::runtime_error("column '" + col.name + "': cast to " + col.out->ToString() + ": " + r.status().ToString());
   return *r;
+}
+
+arrow::FieldVector marker_fields() {
+  return {arrow::field("fc_op", arrow::utf8(), false), arrow::field("fc_side", arrow::utf8(), false),
+          arrow::field("fc_count", arrow::int64(), false), arrow::field("fc_changed", arrow::utf8(), true)};
 }
 
 }  // namespace fastcmp

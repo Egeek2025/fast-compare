@@ -73,15 +73,17 @@ void parallel_for(size_t n, int threads, Fn fn) {
 }
 
 // "_side" column: the strings "left"/"right" built straight into buffers.
-std::shared_ptr<arrow::Array> side_array(arrow::TypedBufferBuilder<bool>& bits, int64_t n) {
+// One of two strings per row: `if_left` where the bit is set (left side), else `if_right`.
+std::shared_ptr<arrow::Array> side_array(arrow::TypedBufferBuilder<bool>& bits, int64_t n, const std::string& if_left,
+                                         const std::string& if_right) {
   arrow::TypedBufferBuilder<int32_t> offs;
   arrow::BufferBuilder data;
   ok(offs.Reserve(n + 1), "reserve");
-  ok(data.Reserve(n * 5), "reserve");
+  ok(data.Reserve(n * static_cast<int64_t>(std::max(if_left.size(), if_right.size()))), "reserve");
   offs.UnsafeAppend(0);
   for (int64_t i = 0; i < n; ++i) {
-    if (bits.data()[i / 8] >> (i % 8) & 1) data.UnsafeAppend("left", 4);
-    else data.UnsafeAppend("right", 5);
+    const std::string& s = (bits.data()[i / 8] >> (i % 8) & 1) ? if_left : if_right;
+    data.UnsafeAppend(reinterpret_cast<const uint8_t*>(s.data()), static_cast<int64_t>(s.size()));
     offs.UnsafeAppend(static_cast<int32_t>(data.length()));
   }
   std::shared_ptr<arrow::Buffer> ob, db;
@@ -205,12 +207,15 @@ class ParquetPartitionSink : public nkdiff::DiffSink {
     if (n_ == 0) return;
     const Plan& plan = *sh_.plan;
     std::vector<std::shared_ptr<arrow::Array>> arrays;
-    arrays.push_back(side_array(side_, n_));
+    for (size_t c = 0; c < oc_.size(); ++c) arrays.push_back(to_output(plan.cols[c], phys_to_canon(plan.cols[c], finish_column(oc_[c], n_))));
+    oc_.clear();
+    // Without a key a left-only row is a D, a right-only row an I.
+    arrays.push_back(side_array(side_, n_, "D", "I"));
+    arrays.push_back(side_array(side_, n_, "left", "right"));
     std::shared_ptr<arrow::Buffer> cbuf;
     ok(count_.Finish(&cbuf), "finish");
     arrays.push_back(arrow::MakeArray(arrow::ArrayData::Make(arrow::int64(), n_, {nullptr, cbuf}, 0)));
-    for (size_t c = 0; c < oc_.size(); ++c) arrays.push_back(to_output(plan.cols[c], phys_to_canon(plan.cols[c], finish_column(oc_[c], n_))));
-    oc_.clear();
+    arrays.push_back(ok(arrow::MakeArrayOfNull(arrow::utf8(), n_), "null fc_changed"));
     auto batch = arrow::RecordBatch::Make(plan.out_schema, n_, arrays);
     std::call_once(sh_.decided, [&] { sh_.decide(*batch); });
     char name[64];

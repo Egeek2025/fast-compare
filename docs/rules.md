@@ -1,6 +1,6 @@
 # 比对规则
 
-`diff`、`delta`、`analyze` 用同一套规则配对列、统一类型、比较值。比对前可以用 `fastcmp schema` 看每一列最终按什么规则比。
+`diff`、`analyze` 用同一套规则配对列、统一类型、比较值。比对前可以用 `fastcmp schema` 看每一列最终按什么规则比。
 
 ## 列怎样配对
 
@@ -63,12 +63,12 @@
 - **压缩**：`.csv.gz`、`.csv.zst` 直接读（只有 CSV 支持这种外层压缩）。
 - 分隔符、引号、转义、值里的换行见[作业文件参考](config.md#left--right)。
 
-## delta / analyze 的身份规则
+## 按主键比对时的身份规则
 
 - 有主键（`key`）：按主键配对，主键里的 NULL 也当一个值（和 SQL 的 `<=>` 一样）。主键列必须是参与比较的列，不能同时在 `exclude` 里。
 - 没有主键：身份是所有参与比较、又不在 `exclude` 里的列。全被排除时报错。
 - `exclude` 的列不参与比较，但写进输出；`ignore` 的列完全去掉。
-- 主键重复的处理见 [`--on-duplicate`](cli.md#fastcmp-delta)；没有主键时重复行按份数比，不受它影响。
+- 主键重复的处理见 [`--on-duplicate`](cli.md#fastcmp-diff)；没有主键时重复行按份数比，不受它影响。
 
 ## Spark 上的区别
 

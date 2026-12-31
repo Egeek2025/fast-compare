@@ -12,15 +12,14 @@ fast-compare 比对两份大表数据，告诉你哪些行不一样。它不要�
 
 | 子命令 | 回答的问题 | 结果 |
 |---|---|---|
-| [`fastcmp diff`](cli.md#fastcmp-diff) | 两边的行是否完全一样，不一样的是哪些 | 每个差异行一行：哪一边多（`_side`）、多几份（`_count`） |
-| [`fastcmp delta`](cli.md#fastcmp-delta) | 两天的快照之间新增、修改、删除了哪些行 | 变更行：`_op` 为 I / U / D，U 行列出改了哪些列，另附分析报告 |
+| [`fastcmp diff`](cli.md#fastcmp-diff) | 两份数据哪些行不一样；给 `--key` 时按主键看新增、修改、删除 | 结果表：源表的字段，加 `fc_op`（I / U / D）、`fc_side`（left / right）、`fc_count`（份数）、`fc_changed`（改了哪些列）；另有统计表、分析报告和 Hive 建表语句 |
 | [`fastcmp analyze`](cli.md#fastcmp-analyze) | 一张表每天变化多大，改存“检查点 + 每日变更”能省多少 | 中文报告 `report.md` 和 `report.json`，可以一次评估多张表 |
 | [`fastcmp schema`](cli.md#fastcmp-schema) | 两边的列是怎样配对、按什么类型比的 | 打印 JSON，不读数据 |
 
 ## 从哪里开始
 
 1. [安装](install.md)：下载对应系统的发布包，解压即可运行。
-2. [快速上手](quickstart.md)：几分钟跑通 `diff`、`delta`、`analyze`。
+2. [快速上手](quickstart.md)：几分钟跑通 `diff`、`analyze`。
 3. 用到具体参数时查[命令行参考](cli.md)和[作业文件（YAML）参考](config.md)。
 4. 读结果时查[输出格式](output.md)。
 

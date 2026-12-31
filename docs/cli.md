@@ -6,9 +6,9 @@ fastcmp <子命令> [参数]
 
 | 子命令 | 作用 |
 |---|---|
-| [`diff`](#fastcmp-diff) | 按多重集比对两份数据，写出两边多出的行 |
-| [`delta`](#fastcmp-delta) | 按主键（或整行）比对两天的快照，写出新增、修改、删除的行和报告 |
-| [`analyze`](#fastcmp-analyze) | 和 `delta` 同样的比对，只出分析报告；可以一次评估多张表 |
+| [`diff`](#fastcmp-diff) | 按主键（`--key`）或按整行比对两份数据，写出结果表（源表字段加 `fc_op` 等标记列）、统计表、报告和建表语句 |
+| `delta` | `diff` 的旧名字，完全相同 |
+| [`analyze`](#fastcmp-analyze) | 和 `diff` 同样的比对，只出分析报告；可以一次评估多张表 |
 | [`schema`](#fastcmp-schema) | 打印两边的列怎样配对、按什么类型比 |
 | [`version`](#fastcmp-version) | 打印版本 |
 
@@ -25,14 +25,13 @@ fastcmp <子命令> [参数]
 
 | 子命令 | 0 | 1 | 2 |
 |---|---|---|---|
-| `diff` | 两边一致 | 有差异 | 出错 |
-| `delta` | 没有任何变化 | 有新增、修改或删除，或者有按 `--on-duplicate separate` 单独写出的重复主键行 | 出错 |
+| `diff`（`delta`） | 两边一致 | 有新增、修改或删除，或者有按 `--on-duplicate separate` 单独写出的重复主键行 | 出错（包括 `--beeline` 建表失败，这时输出目录是完整的） |
 | `analyze` | 报告已生成（不论有没有变化） | — | 出错 |
 | `schema`、`version` | 成功 | — | 出错 |
 
 - 参数写错（未知参数、缺少值、类型不对）也是 2。`--help` 是 0。
 - 出错时错误信息写在标准错误，以 `fastcmp: error:` 开头，输出目录不会留下半成品（见[结果怎样提交](output.md#结果怎样提交)）。
-- `delta` 遇到重复主键且 `--on-duplicate fail`（默认）时是出错，退出码 2。
+- 有主键时遇到重复主键且 `--on-duplicate fail`（默认）是出错，退出码 2。
 
 ## 通用参数
 
@@ -87,31 +86,85 @@ CSV 的表头、引号、转义、NULL 标记等更多设置只能写在作业�
 
 ## fastcmp diff
 
-按多重集比对两份数据：同样的行出现几次就算几份，两边各自多出的份数写成 Parquet。
+比对两份数据，写出结果表：源表的字段，加上 fastcmp 添加的 `fc_op`、`fc_side`、`fc_count`、`fc_changed`。`fastcmp delta` 是同一个命令的旧名字，参数和输出完全相同。
 
 ```bash
+# 没有主键：整行相同才算同一行
 fastcmp diff --left /data/a --right /data/b -o /data/diff_ab --ignore etl_time
+
+# 有主键：同一个 id 是同一行，能得出修改
+fastcmp diff --left hdfs:///ods.db/t/ds=2026-12-18 --right hdfs:///ods.db/t/ds=2026-12-19 \
+             --key id --exclude 'etl_time,plat_*' --compat hive3 \
+             -o hdfs:///audit/t_diff/dt=20261219 --table audit.t_diff --hive-partition dt=20261219 \
+             --beeline 'jdbc:hive2://hs2:10000/audit'
+```
+
+左边看作旧的一边，右边看作新的一边。怎样认定“同一行”：
+
+| 方式 | 写法 | 结果 |
+|---|---|---|
+| 有主键 | `--key id` 或 `--key a,b` | 按主键配对：只在右边的是 I，只在左边的是 D，两边都有且比较列不同的是 U，`fc_changed` 列出改了哪些列 |
+| 没有主键，整行 | 不给 `--key` | 整行就是身份，结果只有 I 和 D，`fc_count` 是份数。一次修改会是一条 D（旧值）加一条 I（新值） |
+| 没有主键，整行减排除列 | 不给 `--key`，给 `--exclude` | 身份是排除之外的列；排除的列不比较，但照样输出 |
+
+主键不一定是表上定义的主键，只要这几列在每边都不重复就行。两个系统对账、没有新旧之分时，看 `fc_side`（`left` / `right`）比看 I / D 更直观。
+
+结果表的例子（旧表 `1 张三 100.00`、`2 李四 200.00`、`3 王五 300.00`，新表 `1 张三 100.00`、`2 李四 250.00`、`4 赵六 400.00`，`--key id`）：
+
+```
+id  name  amount  fc_op  fc_side  fc_count  fc_changed
+2   李四  250.00  U      right    1         amount
+4   赵六  400.00  I      right    1         NULL
+3   王五  300.00  D      left     1         NULL
+```
+
+不给 `--key` 时：
+
+```
+id  name  amount  fc_op  fc_side  fc_count  fc_changed
+2   李四  200.00  D      left     1         NULL
+3   王五  300.00  D      left     1         NULL
+2   李四  250.00  I      right    1         NULL
+4   赵六  400.00  I      right    1         NULL
 ```
 
 除通用参数外：
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `-o, --out DIR` | 必填（可写在作业文件里） | 输出目录。已存在且不为空时报错，除非加 `--overwrite` |
+| `-o, --out DIR` | 必填（可写在作业文件里） | 输出目录：`data/`、`stats/`、`create_table.sql`、`report.md`、`report.json`、`summary.json`、`schema.json` |
 | `--overwrite` | 关 | 替换已有的输出目录 |
-| `-t, --threads N` | 全部核数 | 工作线程数 |
-| `--memory SIZE` | `4GB` | 内存预算，用来决定落盘分区数，如 `8GB`、`512MB` |
-| `--partitions N` | 自动 | 落盘分区数，必须是 2 的幂。自动时在 16 到 4096 之间，按“每个线程一个分区、约占预算的三分之一”选 |
-| `--spill-dir DIR` | 见下 | 落盘文件放哪里（必须是本地目录） |
-| `--spill-compression C` | `none` | `none` 或 `lz4`：lz4 让落盘文件约小一半，每落盘 1 GB 多用约 2 核秒 |
-| `--no-disk-check` | 关 | 跳过落盘空间检查 |
-| `--table NAME` | 输出目录的最后一级 | `create_table.sql` 里的 Hive 表名，可以写成 `库.表` |
+| `--key a,b` | 无（按整行） | 主键列，可以是复合主键。必须是两边都有、参与比较的列，不能同时被排除 |
+| `--exclude a,'plat_*'` | | 不参与比较、但写进输出的列；支持通配。可以和作业文件里的叠加 |
+| `--on-duplicate M` | `fail` | 只在给了 `--key` 时有用。主键重复时：`fail` 报错退出；`separate` 把重复主键的行写到 `duplicates/`；`multiset` 同一主键内整行相同的抵消，剩下的记 D 和 I |
+| `--key-only-deletes` | 关 | 有主键时 D 行只填主键列，其他列为 NULL（默认带旧行的全部值） |
+| `--group-by 列[:day\|:month\|:year]` | | 报告里按这一列分组统计，如 `create_time:month`。带单位时列必须是日期、时间戳或文本 |
+| `--table NAME` | 输出目录的最后一级 | 报告里的表名，也是 `create_table.sql` 里的 Hive 表名，可以写成 `库.表` |
+| `--hive-partition k=v` | | 建分区表，这次的结果作为分区 `k=v`（可以有多个：`dt=20261219,hour=08`），见“建表” |
+| `--beeline URL` | | 比对完用本机的 beeline 连到这个 JDBC 地址执行 `create_table.sql`，如 `jdbc:hive2://hs2:10000/audit` |
+| `--beeline-bin PATH` | `beeline` | beeline 命令 |
+| `--beeline-user NAME` | | beeline `-n` |
+| `--beeline-password-file F` | | beeline `-w`：存密码的文件。密码不会出现在命令行上 |
 | `--format F` | `parquet` | 输出文件格式：`parquet` 或 `orc`，见下面的“输出格式” |
 | `--compression C` | `zstd`（`--compat hive3` 时 `snappy`） | 输出文件的压缩：`zstd`、`snappy`、`gzip`（ORC 里叫 `zlib`，两个名字都可以）、`lz4`、`none` |
 | `--compat M` | `none` | `none` 或 `hive3`：写 Hive 3.x 能读的文件，见下面的“给 Hive 3 读” |
 | `--dictionary-off a,b` | | 这些输出列不用字典编码 |
 | `--dictionary-on c` | | 这些输出列总用字典编码 |
 | `--no-auto-dictionary` | 关 | 不抽样决定字典编码 |
+| `--checkpoint-days N` | `7` | 报告的存储估算：第 1 年每几天一个检查点 |
+| `--checkpoint-days-later N` | `30` | 报告的存储估算：第 1 年以后每几天一个检查点 |
+| `--retention-years N` | `10` | 报告的存储估算：保留几年 |
+| `--max-read F` | `4` | 报告的存储估算：读某一天最多读几份全量的数据量，用来给出建议的检查点间隔 |
+| `-t, --threads N` | 全部核数 | 工作线程数 |
+| `--memory SIZE` | `4GB` | 内存预算，用来决定落盘分区数，如 `8GB`、`512MB` |
+| `--partitions N` | 自动 | 落盘分区数，必须是 2 的幂。自动时在 16 到 4096 之间，按“每个线程一个分区、约占预算的三分之一”选 |
+| `--spill-dir DIR` | 见下 | 落盘文件放哪里（必须是本地目录） |
+| `--spill-compression C` | `none` | `none` 或 `lz4`：lz4 让落盘文件约小一半，每落盘 1 GB 多用约 2 核秒 |
+| `--no-disk-check` | 关 | 跳过落盘空间检查 |
+
+- 也接受 `--compare`、`--ignore` 等通用参数：`--ignore` 的列完全去掉，`--exclude` 的列只是不比较。
+- 不给 `--key`、`--exclude`、`--group-by` 时用多重集引擎，比按主键的引擎快约 18%（2000 万行 53 秒对 64 秒），结果相同，只是不统计整行重复的行数（`summary.json` 和报告里这几项是 `null`）。
+- 结果表里的列名不能和 `fc_op`、`fc_side`、`fc_count`、`fc_changed` 重名，重名时报错，可以用 `--rename` 改名。
 
 **落盘文件**：比对时每行按哈希写进一个分区文件，读完再逐个分区抵消，所以需要本地磁盘空间，约为两边数据解压后的大小（Parquet / ORC 按文件大小的 5 倍估算，CSV 按 1.2 倍）。
 
@@ -122,7 +175,7 @@ fastcmp diff --left /data/a --right /data/b -o /data/diff_ab --ignore etl_time
 
 **输出格式**：
 
-- 文件是 `diff/part-NNNNN.parquet` 或 `diff/part-NNNNN.orc`。
+- 文件是 `data/part-NNNNN.parquet` 或 `data/part-NNNNN.orc`。
 - 每列的类型和源表相同：两边类型相同的列（CSV 一边算作另一边的类型）原样写，如 `int32`、`decimal(10,2)`、`timestamp(ms, Asia/Taipei)`；两边类型不同的列按比较用的统一类型写（见[比对规则](rules.md#类型怎样统一)）。每列实际写成什么记在 `schema.json` 的 `written_as`。
 - 写出的值是比较时的值：用了 `--trim-strings`、`--empty-as-null` 时，字符串是处理过的。
 - 文件格式本身没有的类型取最近的：Parquet 没有秒单位，秒级时间戳写成毫秒。ORC 的时间戳都是纳秒，时区名不保存（带时区的写成 UTC 时刻）；时刻（time）写成文本，如 `08:30:00.250`；无符号整数写成更宽的有符号整数，`uint64` 写成 `decimal(20,0)`。
@@ -141,69 +194,21 @@ Hive 2.x、Spark、Trino、pyarrow 不需要这个开关。仓库里的 `tests/h
 
 **字典编码**：默认抽样第一个写出的文件（最多 65,536 行），不同值超过一半的列不用字典编码（布尔列、抽样里非 NULL 值不到 1000 个的列不判断，保持字典编码），所有文件都按这个结果写，记在 `summary.json` 的 `output.dictionary_off`。`--dictionary-off`、`--dictionary-on` 优先于抽样。
 
-屏幕输出：
+**建表**：每次都在输出目录写 `create_table.sql`，包括结果表、统计表（`表名_stats`），用了 `--on-duplicate separate` 时还有重复主键表（`表名_duplicates`）。
 
-```
-different: left 100 rows, right 101 rows; left has 2 extra rows (2 distinct), right has 3 extra rows (3 distinct)
-output: /data/diff_ab  (1.23 s)
-```
-
-输出目录的内容见[输出格式：diff](output.md#diff-的输出)。
-
-## fastcmp delta
-
-按行身份比对两天的快照，写出变更行和分析报告。
-
-```bash
-fastcmp delta --left hdfs:///ods.db/t/ds=2026-12-18 --right hdfs:///ods.db/t/ds=2026-12-19 \
-              --key id --exclude 'etl_time,plat_*' -o hdfs:///store.db/t_hist/ds=2026-12-19/part=C
-```
-
-左边是旧快照，右边是新快照。三种认定“同一行”的方式：
-
-| 方式 | 写法 | 结果 |
-|---|---|---|
-| 有主键 | `--key id` 或 `--key a,b` | 按主键配对：只在右边的是 I，只在左边的是 D，两边都有且比较列不同的是 U |
-| 没有主键，整行 | 不给 `--key` | 整行就是身份，结果只有 I 和 D，`_count` 是份数 |
-| 没有主键，整行减排除列 | 不给 `--key`，给 `--exclude` | 身份是排除之外的列；排除的列不比较，但照样输出 |
-
-除通用参数外：
-
-| 参数 | 默认 | 说明 |
-|---|---|---|
-| `-o, --out DIR` | 必填（可写在作业文件里） | 输出目录：`delta/`、`report.md`、`report.json`、`summary.json`、`schema.json` |
-| `--key a,b` | 无（按整行） | 主键列，可以是复合主键。必须是两边都有、参与比较的列，不能同时被排除 |
-| `--exclude a,'plat_*'` | | 不参与比较、但写进输出的列；支持通配。可以和作业文件里的叠加 |
-| `--on-duplicate M` | `fail` | 只在给了 `--key` 时有用。主键重复时：`fail` 报错退出；`separate` 把重复主键的行写到 `duplicates/`；`multiset` 同一主键内整行相同的抵消，剩下的记 D 和 I。没有主键时重复行本来就按份数比，这个设置不起作用 |
-| `--delete-values` | 关 | 有主键时 D 行带上旧行的值（默认只有主键列有值） |
-| `--format F` | `parquet` | 变更行的文件格式：`parquet` 或 `orc`，规则和 `diff` 相同 |
-| `--compression C` | `zstd`（`--compat hive3` 时 `snappy`） | 变更行文件的压缩 |
-| `--compat M` | `none` | `none` 或 `hive3`，和 `diff` 相同 |
-| `--group-by 列[:day\|:month\|:year]` | | 报告里按这一列分组统计，如 `create_time:month`。带单位时列必须是日期、时间戳或文本 |
-| `--table NAME` | | 报告里显示的表名，也是 `create_table.sql` 里的 Hive 表名 |
-| `--checkpoint-days N` | `7` | 报告的存储估算：第 1 年每几天一个检查点 |
-| `--checkpoint-days-later N` | `30` | 报告的存储估算：第 1 年以后每几天一个检查点 |
-| `--retention-years N` | `10` | 报告的存储估算：保留几年 |
-| `--max-read F` | `4` | 报告的存储估算：读某一天最多读几份全量的数据量，用来给出建议的检查点间隔 |
-| `-t, --threads N` | 全部核数 | 工作线程数 |
-| `--memory SIZE` | `4GB` | 内存预算，决定落盘分区数 |
-| `--partitions N` | 自动 | 落盘分区数，2 的幂 |
-| `--spill-dir DIR` | 同 `diff` | 落盘目录 |
-| `--spill-compression C` | `none` | `none` 或 `lz4` |
-| `--overwrite` | 关 | 替换已有的输出目录 |
-| `--no-disk-check` | 关 | 可以写，但 `delta` 目前不做落盘空间检查，所以没有作用 |
-
-- `delta` 也接受 `--compare`、`--ignore` 等通用参数：`--ignore` 的列完全去掉，`--exclude` 的列只是不比较。
-- 输出 Parquet 的字典编码规则和 `diff` 相同，命令行上没有 `--dictionary-*` 参数，可以在作业文件的 `output.dictionary` 里设。
+- 不给 `--hive-partition` 时，表直接建在这次的目录上；表已经存在时改指向这次的目录（`ALTER TABLE ... SET LOCATION`）。
+- 给了 `--hive-partition dt=20261219` 时，表按 `dt` 分区，这次的目录加成分区 `dt='20261219'`；同一分区重跑时先删掉旧分区再加（外部表，旧文件不会被删）。按天跑时每天加一个分区，表只建一次。分区列不能和结果表的列重名。
+- 给了 `--beeline` 时，比对和提交输出都完成后，用 `beeline -u URL [-n 用户] [-w 密码文件] -f create_table.sql` 执行这些语句。Kerberos 集群把 principal 写进 JDBC 地址，运行前先 `kinit`。beeline 失败时退出码是 2，但输出目录是完整的，可以手动执行 `create_table.sql`。
 
 屏幕输出：
 
 ```
-left 1000 rows, right 1010 rows: 20 inserted, 35 updated, 10 deleted, 945 unchanged
-output: hdfs://ns1/store.db/t_hist/ds=2026-12-19/part=C
+different: left 1000 rows, right 1010 rows: 20 I, 35 U, 10 D, 945 unchanged
+output: hdfs://ns1/audit/t_diff/dt=20261219  (12.3 s)
+creating Hive tables: beeline -u jdbc:hive2://hs2:10000/audit -f create_table.sql
 ```
 
-有重复主键时还会打印 `duplicated keys: left N, right N`（没有主键时是 `duplicated rows`）。输出各列的含义见[输出格式：delta](output.md#delta-的输出)，删除的表示和怎样用变更重建某一天见[按主键比对和分析报告](delta_and_report.md)。
+有重复主键时还会打印 `duplicated keys: left N, right N`。输出目录的内容见[输出格式](output.md)，怎样用变更重建某一天见[按主键比对和分析报告](delta_and_report.md)。
 
 ## fastcmp analyze
 
@@ -268,7 +273,7 @@ fastcmp schema -c job.yaml
 
 ```bash
 $ fastcmp version
-fastcmp 0.2.1 (Arrow 26.0.1)
+fastcmp 0.3.0 (Arrow 26.0.1)
 ```
 
 ## 环境变量

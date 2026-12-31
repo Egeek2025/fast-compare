@@ -29,6 +29,7 @@ import pyarrow.parquet as pq
 BIN = None
 ROOT = None
 FAILS = []
+MARKERS = ["fc_op", "fc_side", "fc_count", "fc_changed"]
 CASES = []
 
 
@@ -68,20 +69,22 @@ def run(args, expect_exit=None):
 
 
 def read_output(out, naive_as_utc=()):
-    """Rows of out/diff (Parquet or ORC files). naive_as_utc: columns whose plain timestamps hold UTC wall clock."""
-    files = sorted(os.path.join(out, "diff", f) for f in os.listdir(os.path.join(out, "diff")))
+    """Rows of out/data (Parquet or ORC files). naive_as_utc: columns whose plain timestamps hold UTC wall clock."""
+    files = sorted(os.path.join(out, "data", f) for f in os.listdir(os.path.join(out, "data")))
     left, right = Counter(), Counter()
     schema = None
     for f in files:
         t = paorc.read_table(f) if f.endswith(".orc") else pq.read_table(f)
         schema = t.schema
-        cols = t.column_names[2:]
+        cols = [c for c in t.column_names if c not in MARKERS]
+        check("marker columns", t.column_names[-4:] == MARKERS, str(t.column_names))
         for r in t.to_pylist():
             if naive_as_utc:
                 r = {k: v.replace(tzinfo=dt.timezone.utc) if k in naive_as_utc and isinstance(v, dt.datetime)
                      and v.tzinfo is None else v for k, v in r.items()}
             key = tuple(norm(r[c]) for c in cols)
-            (left if r["_side"] == "left" else right)[key] += r["_count"]
+            check("fc_op", r["fc_op"] == ("D" if r["fc_side"] == "left" else "I") and r["fc_changed"] is None, str(r))
+            (left if r["fc_side"] == "left" else right)[key] += r["fc_count"]
     return left, right, schema
 
 
@@ -108,8 +111,8 @@ def compare_with_oracle(out, exp_l, exp_r, naive_as_utc=()):
             return f"unexpected {extra} missing {missing}"
         raise AssertionError(f"left side: {show(got_l, exp_l)}; right side: {show(got_r, exp_r)}")
     s = json.load(open(os.path.join(out, "summary.json")))
-    check("summary", s["diff_rows"]["left_extra"] == sum(exp_l.values()), f"left count {s['diff_rows']}")
-    check("summary", s["diff_rows"]["right_extra"] == sum(exp_r.values()), f"right count {s['diff_rows']}")
+    check("summary", s["deletes"] == sum(exp_l.values()), f"left count {s['deletes']}")
+    check("summary", s["inserts"] == sum(exp_r.values()), f"right count {s['inserts']}")
     check("summary", s["identical"] == (not exp_l and not exp_r), "identical flag")
     check("summary", os.path.exists(os.path.join(out, "_SUCCESS")), "_SUCCESS")
     return s
@@ -318,7 +321,7 @@ def csv_vs_csv_text():
     exp_r = Counter({("1", "x", "1"): 1})
     compare_with_oracle(f"{root}/out", exp_l, exp_r)
     _, _, schema = read_output(f"{root}/out")
-    check("schema", all(f.type == pa.string() for f in list(schema)[2:]), str(schema))
+    check("schema", all(f.type == pa.string() for f in list(schema) if f.name not in MARKERS), str(schema))
 
 
 @case
@@ -515,8 +518,8 @@ def output_dictionary_choice():
     write_parquet(right, f"{root}/r")
 
     def encodings(out):
-        f = sorted(os.listdir(f"{out}/diff"))[0]
-        md = pq.ParquetFile(f"{out}/diff/{f}").metadata.row_group(0)
+        f = sorted(os.listdir(f"{out}/data"))[0]
+        md = pq.ParquetFile(f"{out}/data/{f}").metadata.row_group(0)
         return {md.column(i).path_in_schema: ("RLE_DICTIONARY" in md.column(i).encodings) for i in range(md.num_columns)}
 
     base = ["diff", "--left", f"{root}/l", "--right", f"{root}/r", "--partitions", "1"]
@@ -550,8 +553,8 @@ def hive3_compat_output():
     write_parquet(left, f"{root}/l")
     write_parquet(right, f"{root}/r")
     run(["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", f"{root}/out", "--compat", "hive3"], expect_exit=1)
-    for f in os.listdir(f"{root}/out/diff"):
-        pf = pq.ParquetFile(f"{root}/out/diff/{f}")
+    for f in os.listdir(f"{root}/out/data"):
+        pf = pq.ParquetFile(f"{root}/out/data/{f}")
         md = pf.metadata
         check("codec", all(md.row_group(0).column(i).compression == "SNAPPY" for i in range(md.num_columns)), f)
         check("int96", pf.schema.column(pf.schema.names.index("ts")).physical_type == "INT96", f)
@@ -594,10 +597,10 @@ def orc_output():
         out = f"{root}/{name}"
         run(["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", out, "--format", "orc", "-t", "3"] + extra,
             expect_exit=1)
-        files = os.listdir(f"{out}/diff")
+        files = os.listdir(f"{out}/data")
         check("ext", files and all(f.endswith(".orc") for f in files), str(files))
         for f in files:
-            o = paorc.ORCFile(f"{out}/diff/{f}")
+            o = paorc.ORCFile(f"{out}/data/{f}")
             check("codec", o.compression == codec, f"{name} {f} {o.compression}")
             tz = o.schema.field("tsz").type.tz
             check("tsz type", (tz is None) == hive, f"{name} {o.schema.field('tsz').type}")
@@ -633,8 +636,8 @@ def output_keeps_source_types():
     for fmt in ["parquet", "orc"]:
         out = f"{root}/{fmt}"
         run(["diff", "--left", f"{root}/l", "--right", f"{root}/r", "-o", out, "--format", fmt], expect_exit=1)
-        f0 = sorted(os.listdir(f"{out}/diff"))[0]
-        sch = (paorc.ORCFile(f"{out}/diff/{f0}").schema if fmt == "orc" else pq.read_schema(f"{out}/diff/{f0}"))
+        f0 = sorted(os.listdir(f"{out}/data"))[0]
+        sch = (paorc.ORCFile(f"{out}/data/{f0}").schema if fmt == "orc" else pq.read_schema(f"{out}/data/{f0}"))
         want = {"k": pa.int16(), "qty": pa.int64(), "f": pa.float32(), "amt": pa.decimal128(10, 2),
                 "ts": pa.timestamp("ms", tz="Asia/Taipei"), "nts": pa.timestamp("s"), "s": pa.string(),
                 "ls": pa.large_string(), "day": pa.date32(), "t": pa.time32("ms")}
@@ -648,7 +651,7 @@ def output_keeps_source_types():
         if fmt == "parquet":
             got = read_output(out)
             exp_cols = [c for c in left.column_names if c != "s"] + ["s"]
-            idx = [list(got[2].names[2:]).index(c) for c in exp_cols]
+            idx = [[n for n in got[2].names if n not in MARKERS].index(c) for c in exp_cols]
             reorder = lambda cnt: Counter({tuple(k[i] for i in idx): v for k, v in cnt.items()})
             check("rows", reorder(got[0]) == exp[0] and reorder(got[1]) == exp[1], "rows differ from the oracle")
         js = json.load(open(f"{out}/schema.json"))
@@ -656,10 +659,14 @@ def output_keeps_source_types():
         check("schema.json", wa["amt"] == "decimal128(10, 2)" and wa["qty"] == "int64", str(wa))
         sql = open(f"{out}/create_table.sql").read()
         cols = dict(re.findall(r"^  `([^`]+)` ([A-Z]+(?:\(\d+,\d+\))?)", sql, re.M))
-        check("create_table.sql", cols == {"_side": "STRING", "_count": "BIGINT", "k": "SMALLINT", "qty": "BIGINT",
-                                            "f": "FLOAT", "amt": "DECIMAL(10,2)", "ts": "TIMESTAMP", "nts": "TIMESTAMP",
-                                            "s": "STRING", "ls": "STRING", "day": "DATE", "t": "STRING"}, str(cols))
-        check("create_table.sql", f"STORED AS {fmt.upper()}" in sql and f"LOCATION '{out}/diff';" in sql
+        data_sql = sql.split("CREATE EXTERNAL TABLE")[1]
+        cols = dict(re.findall(r"^  `([^`]+)` ([A-Z]+(?:\(\d+,\d+\))?)", data_sql, re.M))
+        check("create_table.sql", cols == {"k": "SMALLINT", "qty": "BIGINT", "f": "FLOAT", "amt": "DECIMAL(10,2)",
+                                            "ts": "TIMESTAMP", "nts": "TIMESTAMP", "s": "STRING", "ls": "STRING",
+                                            "day": "DATE", "t": "STRING", "fc_op": "STRING", "fc_side": "STRING",
+                                            "fc_count": "BIGINT", "fc_changed": "STRING"}, str(cols))
+        check("create_table.sql", f"STORED AS {fmt.upper()}" in sql and f"LOCATION '{out}/data';" in sql and f"LOCATION '{out}/stats';" in sql
+              and "CREATE EXTERNAL TABLE IF NOT EXISTS " + fmt + "_stats (" in sql
               and "CREATE EXTERNAL TABLE IF NOT EXISTS " + fmt + " (" in sql, sql)
 
 
@@ -716,22 +723,22 @@ def numeric_values_round_trip():
             out = f"{root}/{kind}/out_{fmt}{len(extra)}"
             run(["diff", "--left", f"{root}/{kind}/l", "--right", f"{root}/{kind}/r", "-o", out] + extra, expect_exit=1)
             n = 0
-            for f in os.listdir(f"{out}/diff"):
-                t = paorc.read_table(f"{out}/diff/{f}") if f.endswith(".orc") else pq.read_table(f"{out}/diff/{f}")
+            for f in os.listdir(f"{out}/data"):
+                t = paorc.read_table(f"{out}/data/{f}") if f.endswith(".orc") else pq.read_table(f"{out}/data/{f}")
                 for r in t.to_pylist():
                     n += 1
                     for c, v in r.items():
-                        if c in ("_side", "_count"):
+                        if c in MARKERS:
                             continue
                         w = src[r["id"]][c]
                         same = v == w or (v is None and w is None)
                         check("value", same, f"{kind} -> {fmt} {extra}: id {r['id']} {c}: wrote {v!r}, source {w!r}")
             check("rows", n == 18, f"{kind} -> {fmt} {extra}: {n} rows")
             # A column chunk that is all NULL has no dictionary (Hive's vectorized reader fails on an empty one).
-            for f in os.listdir(f"{out}/diff"):
+            for f in os.listdir(f"{out}/data"):
                 if not f.endswith(".parquet"):
                     continue
-                md = pq.ParquetFile(f"{out}/diff/{f}").metadata
+                md = pq.ParquetFile(f"{out}/data/{f}").metadata
                 for g in range(md.num_row_groups):
                     for i in range(md.num_columns):
                         c = md.row_group(g).column(i)

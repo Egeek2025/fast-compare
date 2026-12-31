@@ -1,6 +1,6 @@
 # 作业文件（YAML）参考
 
-复杂一点的比对可以写成 YAML 作业文件，用 `-c job.yaml`（或 `--config job.yaml`）指定。`diff`、`delta`、`analyze`、`schema` 读同一种文件；每个子命令只用和自己有关的字段，其余的不报错也不起作用。
+复杂一点的比对可以写成 YAML 作业文件，用 `-c job.yaml`（或 `--config job.yaml`）指定。`diff`（和旧名字 `delta`）、`analyze`、`schema` 读同一种文件；每个子命令只用和自己有关的字段，其余的不报错也不起作用。
 
 !!! warning "拼错的字段不会报错"
     作业文件里认不出的字段会被直接忽略，不会提示。写完后建议先跑一次 `fastcmp schema -c job.yaml` 看列的配对，结果目录里的 `summary.json` 的 `options` 也记录了实际生效的设置。
@@ -27,8 +27,8 @@ columns:
     right.ORDER_NO: order_id
   ignore: [etl_time, "plat_*"]
   # compare: [order_id, user_id, qty, price]
-  # key: [order_id]                # delta / analyze
-  # exclude: [update_time]         # delta / analyze
+  # key: [order_id]                # 按主键比；不写时按整行
+  # exclude: [update_time]
 
 compare:
   mode: multiset
@@ -56,6 +56,13 @@ output:
   # format: orc                   # 或 parquet（默认）
   # compat: hive3                 # 给 Hive 3.x 读：snappy，Hive 认得的时间戳
   overwrite: false
+
+hive:
+  table: audit.orders_diff
+  partition: dt=20261218          # 或写成 {dt: "20261218"}
+  # beeline: jdbc:hive2://hs2:10000/audit
+  # user: etl
+  # password_file: /home/etl/.hive_pw
 ```
 
 ## left / right
@@ -93,8 +100,8 @@ YAML 里双引号中的 `\t`、`\x01` 会先被 YAML 转成真正的控制字符
 | `rename` | 映射 | | `left.源列名: 新列名` 或 `right.源列名: 新列名`，改名后再配对。键必须以 `left.` 或 `right.` 开头。命令行 `--rename` |
 | `ignore` | 字符串列表 | | 完全去掉的列（改名之后的名字），支持 `*`、`?` 通配。给了 `compare` 时以 `compare` 为准。命令行 `--ignore` |
 | `compare` | 字符串列表 | 全部列 | 只比较这些列，也决定输出列的顺序。命令行 `--compare` |
-| `key` | 字符串列表 | 无 | `delta` / `analyze` 的主键列。命令行 `--key` |
-| `exclude` | 字符串列表 | | `delta` / `analyze`：不参与比较、但写进输出的列，支持通配。命令行 `--exclude` |
+| `key` | 字符串列表 | 无 | 主键列；不写时按整行比。命令行 `--key` |
+| `exclude` | 字符串列表 | | 不参与比较、但写进输出的列，支持通配。命令行 `--exclude` |
 
 ## compare
 
@@ -147,11 +154,24 @@ YAML 里双引号中的 `\t`、`\x01` 会先被 YAML 转成真正的控制字符
 | `dictionary.off` | 字符串列表 | | 这些输出列不用字典编码。命令行 `--dictionary-off` |
 | `dictionary.on` | 字符串列表 | | 这些输出列总用字典编码。命令行 `--dictionary-on` |
 
-`diff` 和 `delta` 都按 `output` 写 Parquet 或 ORC；`analyze` 只用 `path`、`overwrite`。
+`diff` 按 `output` 写 Parquet 或 ORC；`analyze` 只用 `path`、`overwrite`。
 
-## delta / analyze
+## hive
 
-`delta` 和 `analyze` 的设置可以写在 `delta:` 或 `analyze:` 段里（两段字段相同，不论跑哪个子命令都会读；两段都有同一字段时以 `analyze:` 为准）。
+`create_table.sql` 和 beeline 的设置。
+
+| 字段 | 类型 | 默认 | 说明 |
+|---|---|---|---|
+| `table` | 字符串 | 输出目录的最后一级 | Hive 表名，可以写成 `库.表`。命令行 `--table` |
+| `partition` | 字符串或映射 | | 分区：`dt=20261218` 或 `{dt: "20261218", hour: "08"}`。命令行 `--hive-partition` |
+| `beeline` | 字符串 | | 比对完用 beeline 连到这个 JDBC 地址执行 `create_table.sql`。命令行 `--beeline` |
+| `beeline_bin` | 字符串 | `beeline` | beeline 命令。命令行 `--beeline-bin` |
+| `user` | 字符串 | | beeline `-n`。命令行 `--beeline-user` |
+| `password_file` | 字符串 | | beeline `-w`：存密码的文件。命令行 `--beeline-password-file` |
+
+## diff / delta / analyze
+
+按主键比对和报告的设置可以写在 `diff:`、`delta:` 或 `analyze:` 段里（字段相同，不论跑哪个子命令都会读；几段都有同一字段时，后读的 `analyze:` 为准）。
 
 | 字段 | 类型 | 默认 | 说明 |
 |---|---|---|---|
@@ -160,7 +180,7 @@ YAML 里双引号中的 `\t`、`\x01` 会先被 YAML 转成真正的控制字符
 | `exclude` | 字符串列表 | | 不比较、但输出的列，支持通配 |
 | `ignore` | 字符串列表 | | 完全去掉的列，支持通配 |
 | `on_duplicate` | 字符串 | `fail` | `fail`、`separate`、`multiset`，只在有主键时起作用。命令行 `--on-duplicate` |
-| `delete_values` | 布尔 | `false` | 有主键时 D 行带旧值。命令行 `--delete-values` |
+| `delete_values` | 布尔 | `true` | 有主键时 D 行带旧行的值；`false` 时只有主键列有值。命令行 `--key-only-deletes` 等于设 `false` |
 | `group_by` | 字符串 | | `列名`，或 `列名:day`、`列名:month`、`列名:year`。命令行 `--group-by` |
 | `checkpoint_days_year1` | 整数 | `7` | 存储估算：第 1 年每几天一个检查点。命令行 `--checkpoint-days` |
 | `checkpoint_days_later` | 整数 | `30` | 存储估算：第 1 年以后。命令行 `--checkpoint-days-later` |
@@ -202,7 +222,7 @@ tables:
 |---|---|
 | `name`（或 `table`） | 表名，也用作输出子目录名（`/`、`\`、空格换成 `_`）。每张表都写上，免得重名：没写时沿用共用设置里的表名（`--table` 或 `analyze.name`），共用设置也没有时才用 `table1`、`table2`…… |
 | `pairs` | 必填。快照对的列表，每项 `{left: 旧, right: 新}`，两项都要有 |
-| `key`、`exclude`、`ignore`、`on_duplicate`、`delete_values`、`group_by`、`checkpoint_days_year1`、`checkpoint_days_later`、`retention_years`、`max_read_full`、`format` | 和 [delta / analyze](#delta--analyze) 段相同。写了就**替换**共用的值（列表也是整个替换），没写就沿用共用的值。表里的 `format` 同时设两边，并且优先于顶层的 `left.format`、`right.format` |
+| `key`、`exclude`、`ignore`、`on_duplicate`、`delete_values`、`group_by`、`checkpoint_days_year1`、`checkpoint_days_later`、`retention_years`、`max_read_full`、`format` | 和 [diff / delta / analyze](#diff--delta--analyze) 段相同。写了就**替换**共用的值（列表也是整个替换），没写就沿用共用的值。表里的 `format` 同时设两边，并且优先于顶层的 `left.format`、`right.format` |
 
 - 表的字段优先于命令行参数：命令行的 `--key`、`--exclude` 等先和共用设置合并，再被每张表自己写的字段覆盖。
 - 文件里有 `tables:` 时，顶层的 `left`、`right` 和命令行的 `--left`、`--right` 不起作用（但 `left.csv`、`right.csv` 这类读法设置仍然对每一对生效）。
@@ -217,4 +237,4 @@ tables:
     - 开关类参数只在传了的时候生效：`--case-insensitive`、`--overwrite` 等把设置打开，`--no-disk-check`、`--no-auto-dictionary` 把设置关掉；不传时沿用文件里的值。命令行没有办法把文件里打开的 `case_insensitive`、`overwrite` 等关掉，要改文件。
 3. `analyze` 的 `tables:` 里每张表的字段最后生效，见上一节。
 
-作业文件内部，同一设置写在几处时：`columns.key` / `columns.exclude` 优先于 `delta:` / `analyze:` 段；`columns.ignore` 优先于 `delta:` / `analyze:` 段的 `ignore`；`compare.columns` 优先于 `columns.compare`；`left.format` / `right.format` 优先于 `delta.format`。
+作业文件内部，同一设置写在几处时：`columns.key` / `columns.exclude` 优先于 `diff:` / `delta:` / `analyze:` 段；`columns.ignore` 优先于这几段的 `ignore`；`compare.columns` 优先于 `columns.compare`；`left.format` / `right.format` 优先于 `delta.format`。

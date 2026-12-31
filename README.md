@@ -140,7 +140,7 @@ nkdiff::SpillDiffStats st = d.finish([&](int partition) { return make_my_sink(pa
 
 ## fastcmp 命令行工具（第一期）
 
-`fastcmp` 比对两个目录或文件（Parquet、ORC、CSV/DSV），把两边多出来的行写成一个 Parquet 或 ORC 目录（`--format orc`），列的类型和源表相同。输入和输出可以是本地路径、`s3://` 或 `hdfs://`，两边可以在不同的存储上（见下面“读写 S3 和 HDFS”）。不需要主键：同样的行出现几次就比几次（多重集）。只读一遍数据：读的同时按行哈希分区落盘，再逐个分区抵消，剩下的就是差异。
+`fastcmp diff` 比对两个目录或文件（Parquet、ORC、CSV/DSV），写出结果表：源表的字段（类型和源表相同），加上 `fc_op`（I / U / D）、`fc_side`（left / right）、`fc_count`（份数）、`fc_changed`（U 行改了哪些列），格式是 Parquet 或 ORC（`--format orc`）。给 `--key` 时按主键配对，能得出修改 U；不给时按整行比，只有 I 和 D。输入和输出可以是本地路径、`s3://` 或 `hdfs://`，两边可以在不同的存储上（见下面“读写 S3 和 HDFS”）。不给主键时同样的行出现几次就比几次（多重集）。只读一遍数据：读的同时按行哈希分区落盘，再逐个分区抵消，剩下的就是差异。
 
 ```
 fastcmp diff --left /data/a --right /data/b -o /data/diff_ab \
@@ -151,14 +151,17 @@ fastcmp diff --left /data/a --right /data/b -o /data/diff_ab \
 
 输出目录：
 
-- `diff/part-NNNNN.parquet`：差异行。`_side` 是 `left` 或 `right`，`_count` 是这一行在该侧多出的次数，后面是比对的列。
-- `summary.json`：行数、差异行数、各阶段耗时、输入文件清单（大小和修改时间）、所用选项、跳过的列。
+- `data/part-NNNNN.parquet`：结果表。源表的列在前，后面是 `fc_op`、`fc_side`、`fc_count`、`fc_changed`。
+- `stats/part-00000.parquet`：统计表，一次运行一行：两边行数、I/U/D 数、未变行数、每列改了多少行。
+- `create_table.sql`：结果表、统计表的 Hive 建表语句。`--hive-partition dt=20261231` 时建分区表、这次的结果加成一个分区；`--beeline jdbc:hive2://...` 时比对完直接用 beeline 执行。
+- `report.md`、`report.json`：分析报告。
+- `summary.json`：行数、增删改行数、各阶段耗时、输入文件清单（大小和修改时间）、所用选项、跳过的列。
 - `schema.json`：每列两侧的原始类型、统一后的比对类型和规则。
 - `_SUCCESS`：写完的标记。先写到同级的临时目录，完成后一次改名，所以看到目录就说明结果完整。
 
 输出编码：第一个写出的文件抽样最多 65,536 行，不同值超过一半的列（如订单号、时间戳）不用字典编码，所有文件共用这个结果，写进 `summary.json` 的 `output.dictionary_off`。1 亿行时抵消加写出快约 7%，文件略小。`--dictionary-off a,b`、`--dictionary-on c` 手动指定，优先于抽样；`--no-auto-dictionary` 关掉抽样。
 
-输出格式：`--format parquet`（默认）或 `--format orc`。两边类型相同的列按源表的类型写（`int32`、`decimal(10,2)`、时间戳的单位和时区都不变），两边不同的列按比较类型写，`schema.json` 的 `written_as` 记着每列写成了什么，`create_table.sql` 是对应的 Hive 建表语句。
+输出格式：`--format parquet`（默认）或 `--format orc`。两边类型相同的列按源表的类型写（`int32`、`decimal(10,2)`、时间戳的单位和时区都不变），两边不同的列按比较类型写，`schema.json` 的 `written_as` 记着每列写成了什么。
 
 给 Hive 3 读：加 `--compat hive3`（或 YAML 里 `output: {compat: hive3}`），Parquet 和 ORC 都适用。Hive 3.1 自带 parquet-mr 1.10 和 ORC 1.5，常见的 Hadoop 构建没有 zstd 本地库，读 zstd 的 Parquet 会报 `Can not read value at 0 in block -1`；ORC 1.5 不认 zstd，也不认带时区的时间戳。兼容模式改用 snappy 压缩（显式写了 `--compression` 则以它为准，并提示风险）；Parquet 时间戳写成 INT96，并在文件尾写 `writer.time.zone=UTC`，否则 Hive 会按集群时区把时间平移（台北差 8 小时）；ORC 里带时区的时间戳写成 UTC 时间。代价是 Parquet 文件比 zstd 大约 50%。`tests/hive3/run.sh` 用 hive-exec 3.1.3 自己的 Parquet 和 ORC 读取代码检查输出，需要 Java 和 Maven。
 
@@ -173,15 +176,16 @@ fastcmp diff --left /data/a --right /data/b -o /data/diff_ab \
 - CSV 里不加引号的空字段和 `\N` 是 NULL，加引号的 `""` 是空串（Spark、pyarrow、DuckDB 写出的 CSV 都是这样）。Hive 文本表在 YAML 里设 `strings_can_be_null: false`，这时只有 `\N` 是 NULL。
 - 嵌套类型（list、struct、map）不比，记在 `summary.json` 的 `columns_skipped`。
 
-### 按主键比对和分析报告：fastcmp delta / analyze
+### 按主键比对和分析报告：fastcmp diff --key / analyze
 
-`fastcmp delta` 按主键（`--key`，可复合）比两天的快照，输出新增 I、修改 U（`_changed` 列出改了的列）、删除 D（默认只带主键的墓碑）；没有主键时按整行、或整行减去 `--exclude` 的列来认定同一行，结果是按份数的新增和删除。`--exclude` 的列不参与比较但照样输出，`--ignore` / `--exclude` 都支持 `plat_*` 这样的通配。主键重复时 `--on-duplicate fail | separate | multiset`。
+`fastcmp diff --key id`（可复合；`fastcmp delta` 是同一个命令的旧名字）按主键比两天的快照，输出新增 I、修改 U（`fc_changed` 列出改了的列）、删除 D（带旧行的值，`--key-only-deletes` 时只带主键）；没有主键时按整行、或整行减去 `--exclude` 的列来认定同一行，结果是按份数的新增和删除。`--exclude` 的列不参与比较但照样输出，`--ignore` / `--exclude` 都支持 `plat_*` 这样的通配。主键重复时 `--on-duplicate fail | separate | multiset`。
 
 `fastcmp analyze` 只出报告（`report.md` 中文、`report.json`）：增删改的行数和比例、每列改动多少、只改一列的行、主键是否唯一、主键含 NULL、可选按列分组（如 `--group-by create_time:month`）、按“检查点 + 每日变更”估算 10 年省多少存储和建议的检查点间隔。用 YAML 的 `tables:` 可以一次评估多张表、每张表多对日期，并生成按可省存储排序的汇总。
 
 ```
-fastcmp delta   --left hdfs:///ods.db/t/ds=2026-12-18 --right hdfs:///ods.db/t/ds=2026-12-19 \
-                --key id --exclude 'etl_time,plat_*' -o hdfs:///store.db/t_hist/ds=2026-12-19/part=C
+fastcmp diff    --left hdfs:///ods.db/t/ds=2026-12-18 --right hdfs:///ods.db/t/ds=2026-12-19 \
+                --key id --exclude 'etl_time,plat_*' --compat hive3 -o hdfs:///audit/t_diff/dt=20261219 \
+                --table audit.t_diff --hive-partition dt=20261219 --beeline 'jdbc:hive2://hs2:10000/audit'
 fastcmp analyze --left ... --right ... --key id --exclude 'etl_time,plat_*' --group-by create_time:month
 fastcmp analyze -c tables.yaml -o /reports/2026-12
 ```
@@ -235,7 +239,7 @@ scripts/el-build.sh el8                 # 或者：在容器里构建、测试�
 python tests/e2e.py --bin build/fastcmp
 ```
 
-- `tests/e2e_delta.py`：`fastcmp delta` / `analyze` 的 8 个场景，用 DuckDB 核对：有主键时和按主键 `FULL OUTER JOIN`（NULL 主键也配对）逐行比，包括每行改了哪些列；没有主键（整行、整行减排除列）时和 `EXCEPT ALL` 比；每个场景都用旧快照加变更重建新快照，必须完全一致；还有删除带旧值、三种主键重复处理、按月分组、多表汇总和错误参数。`tests/test_keyed.cpp` 是核心库 KeyedDiff 的单元测试（随机数据对照参考实现、强制哈希碰撞、落盘和 LZ4）。
+- `tests/e2e_delta.py`：`fastcmp diff --key` / `analyze` 的 10 个场景，用 DuckDB 核对：有主键时和按主键 `FULL OUTER JOIN`（NULL 主键也配对）逐行比，包括每行改了哪些列；没有主键（整行、整行减排除列）时和 `EXCEPT ALL` 比；每个场景都用旧快照加变更重建新快照，必须完全一致；还有删除带旧值、三种主键重复处理、按月分组、多表汇总、错误参数、Hive 3 兼容，以及结果表的列、统计表、分区建表语句和 beeline 调用（用替身 beeline 核对参数和语句）。`tests/test_keyed.cpp` 是核心库 KeyedDiff 的单元测试（随机数据对照参考实现、强制哈希碰撞、落盘和 LZ4）。
 
 ```
 python tests/e2e_delta.py --bin build/fastcmp
@@ -265,7 +269,7 @@ python tests/e2e_remote.py --bin build/fastcmp
 
 1. 跑在哪个引擎上，两张表是否在同一个系统里。如果在同一引擎，阶段一、二最好直接在引擎里做聚合（需要把同一个哈希函数做成 UDF），库只负责比对指纹和阶段三；如果跨系统（比如 MySQL 对 Hive），要先定类型对齐规则。
 2. 更多类型和比较语义：DECIMAL(>18)、带时区的时间戳、CHAR 尾部空格、排序规则（是否按字节比较）、数组/JSON 等。
-3. 审计结果表的结构：现在是 `_side`（0 左多、1 右多）+ `_count`（多出的份数）+ 原表所有列。是否要展开成重复行、加运行批次号和时间、分区与重跑覆盖的规则。
+3. 审计结果表的结构：已定为原表所有列 + `fc_op`、`fc_side`、`fc_count`、`fc_changed`，分区和重跑覆盖由 `--hive-partition` 处理，运行批次号和时间在统计表里。
 4. “服务端直写”的方式：由库把结果批量写回（`ColumnarSink` 已按块输出），还是只把差异行的哈希和份数交给引擎，由引擎执行 `INSERT ... SELECT`，数据不离开服务端。
 5. 两遍扫描之间数据必须不变：需要快照、时间旅行读，或比对期间冻结写入。
 6. 预期的差异量级：决定桶位数，以及差异很大时阶段三是否需要落盘。

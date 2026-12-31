@@ -170,7 +170,7 @@ void derive_group(const GroupSpec& g, const nkdiff::Column& src, size_t n, std::
   out.data = data.data();
 }
 
-// Writes one partition's change rows: _op, _count, _changed, then the plan's columns.
+// Writes one partition's change rows: the plan's columns, then fc_op, fc_side, fc_count, fc_changed.
 class DeltaParquetSink : public nkdiff::KeyedSink {
  public:
   struct Shared {
@@ -254,25 +254,28 @@ class DeltaParquetSink : public nkdiff::KeyedSink {
     const Plan& plan = *sh_.plan;
     const int64_t n = n_[which];
     std::vector<std::shared_ptr<arrow::Array>> arrays;
-    if (which == 0) {
-      arrow::StringBuilder ob, cb;
+    for (size_t c = 0; c < plan.cols.size(); ++c)
+      arrays.push_back(to_output(plan.cols[c], phys_to_canon(plan.cols[c], finish_column(cols_[which][c], n))));
+    if (which == 0) {  // fc_op, fc_side, fc_count, fc_changed
+      arrow::StringBuilder ob, sb, cb;
       arrow::Int64Builder kb;
       for (int64_t i = 0; i < n; ++i) {
-        ok(ob.Append(std::string(1, op_[static_cast<size_t>(i)])), "append");
+        const char op = op_[static_cast<size_t>(i)];
+        ok(ob.Append(std::string(1, op)), "append");
+        ok(sb.Append(op == 'D' ? "left" : "right"), "append");
         ok(kb.Append(count_[static_cast<size_t>(i)]), "append");
-        if (op_[static_cast<size_t>(i)] == 'U') ok(cb.Append(changed_[static_cast<size_t>(i)]), "append");
+        if (op == 'U') ok(cb.Append(changed_[static_cast<size_t>(i)]), "append");
         else ok(cb.AppendNull(), "append");
       }
       arrays.push_back(ok(ob.Finish(), "finish"));
+      arrays.push_back(ok(sb.Finish(), "finish"));
       arrays.push_back(ok(kb.Finish(), "finish"));
       arrays.push_back(ok(cb.Finish(), "finish"));
-    } else {
+    } else {  // fc_side
       arrow::StringBuilder sb;
       for (const auto& s : dup_side_) ok(sb.Append(s), "append");
       arrays.push_back(ok(sb.Finish(), "finish"));
     }
-    for (size_t c = 0; c < plan.cols.size(); ++c)
-      arrays.push_back(to_output(plan.cols[c], phys_to_canon(plan.cols[c], finish_column(cols_[which][c], n))));
     auto batch = arrow::RecordBatch::Make(which == 0 ? sh_.schema : sh_.dup_schema, n, arrays);
     std::call_once(sh_.decided, [&] {
       if (sh_.cfg->out_format == "parquet") sh_.props = writer_props(*sh_.cfg, plan, *batch, &sh_.dictionary_off);
@@ -414,15 +417,8 @@ DeltaResult run_delta(const Config& cfg, const Plan& plan, const Dataset& left, 
   shared.dup_dir = dup_dir;
   shared.tombstones = !cfg.delete_values;
   check_output(cfg);
-  arrow::FieldVector f{arrow::field("_op", arrow::utf8(), false), arrow::field("_count", arrow::int64(), false),
-                       arrow::field("_changed", arrow::utf8(), true)};
-  arrow::FieldVector fd{arrow::field("_side", arrow::utf8(), false)};
-  for (int i = 2; i < plan.out_schema->num_fields(); ++i) {
-    f.push_back(plan.out_schema->field(i));
-    fd.push_back(plan.out_schema->field(i));
-  }
-  shared.schema = arrow::schema(f);
-  shared.dup_schema = arrow::schema(fd);
+  shared.schema = plan.out_schema;
+  shared.dup_schema = duplicates_schema(plan);
   if (cfg.compat == "hive3") {  // same footer and timestamps as diff's ParquetPartitionSink
     auto md = arrow::key_value_metadata({"writer.time.zone"}, {"UTC"});
     shared.schema = shared.schema->WithMetadata(md);
@@ -448,6 +444,13 @@ DeltaResult run_delta(const Config& cfg, const Plan& plan, const Dataset& left, 
   return res;
 }
 
+std::shared_ptr<arrow::Schema> duplicates_schema(const Plan& plan) {
+  arrow::FieldVector fd;
+  for (size_t i = 0; i < plan.cols.size(); ++i) fd.push_back(plan.out_schema->field(static_cast<int>(i)));
+  fd.push_back(arrow::field("fc_side", arrow::utf8(), false));
+  return arrow::schema(fd);
+}
+
 nkdiff::ReportInput report_input(const Config& cfg, const DeltaResult& r, const Dataset& left, const Dataset& right,
                                  double seconds) {
   nkdiff::ReportInput in;
@@ -466,6 +469,7 @@ nkdiff::ReportInput report_input(const Config& cfg, const DeltaResult& r, const 
   in.excluded = cfg.exclude;
   in.dropped = cfg.ignore;
   in.seconds = seconds;
+  in.duplicates_counted = r.duplicates_counted;
   return in;
 }
 
@@ -476,8 +480,10 @@ nlohmann::json DeltaResult::to_json() const {
           {"updates", s.updates},
           {"deletes", s.deletes},
           {"unchanged", s.unchanged},
-          {"duplicate_keys", {{"left", s.dup_keys[0]}, {"right", s.dup_keys[1]}}},
-          {"duplicate_rows", {{"left", s.dup_rows[0]}, {"right", s.dup_rows[1]}}},
+          {"duplicate_keys", duplicates_counted ? nlohmann::json{{"left", s.dup_keys[0]}, {"right", s.dup_keys[1]}}
+                                                : nlohmann::json()},
+          {"duplicate_rows", duplicates_counted ? nlohmann::json{{"left", s.dup_rows[0]}, {"right", s.dup_rows[1]}}
+                                                : nlohmann::json()},
           {"null_key_rows", {{"left", s.null_key_rows[0]}, {"right", s.null_key_rows[1]}}},
           {"mode", layout && layout->identity_mode() ? "identity" : "key"},
           {"key_columns", layout ? layout->sub[0].names : std::vector<std::string>{}},

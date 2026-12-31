@@ -179,10 +179,13 @@ std::string report_json(const ReportInput& in, const KeyedDiffStats& st) {
   o << "  \"insert_distinct\": " << st.insert_distinct << ",\n  \"delete_distinct\": " << st.delete_distinct << ",\n";
   o << "  \"rates\": {\"insert\": " << jnum(f.insert_rate) << ", \"update\": " << jnum(f.update_rate)
     << ", \"delete\": " << jnum(f.delete_rate) << ", \"change\": " << jnum(f.change_rate) << "},\n";
-  o << "  \"key_quality\": {\"unique\": " << ((st.dup_keys[0] + st.dup_keys[1]) == 0 ? "true" : "false")
-    << ", \"duplicate_keys\": {\"left\": " << st.dup_keys[0] << ", \"right\": " << st.dup_keys[1]
-    << "}, \"duplicate_rows\": {\"left\": " << st.dup_rows[0] << ", \"right\": " << st.dup_rows[1]
-    << "}, \"separated_rows\": " << st.dup_separated_rows << ", \"null_key_rows\": {\"left\": " << st.null_key_rows[0]
+  if (in.duplicates_counted)
+    o << "  \"key_quality\": {\"unique\": " << ((st.dup_keys[0] + st.dup_keys[1]) == 0 ? "true" : "false")
+      << ", \"duplicate_keys\": {\"left\": " << st.dup_keys[0] << ", \"right\": " << st.dup_keys[1]
+      << "}, \"duplicate_rows\": {\"left\": " << st.dup_rows[0] << ", \"right\": " << st.dup_rows[1] << "}";
+  else
+    o << "  \"key_quality\": {\"unique\": null, \"duplicate_keys\": null, \"duplicate_rows\": null";
+  o << ", \"separated_rows\": " << st.dup_separated_rows << ", \"null_key_rows\": {\"left\": " << st.null_key_rows[0]
     << ", \"right\": " << st.null_key_rows[1] << "}, \"duplicate_key_samples\": " << jlist(st.dup_key_samples) << "},\n";
   o << "  \"avg_changed_columns_per_update\": " << jnum(f.avg_changed_columns) << ",\n";
   o << "  \"changed_columns_histogram\": [";
