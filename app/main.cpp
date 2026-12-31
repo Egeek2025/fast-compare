@@ -40,7 +40,7 @@ extern char** environ;
 using fastcmp::Config;
 
 #ifndef FASTCMP_VERSION
-#define FASTCMP_VERSION "0.3.0"
+#define FASTCMP_VERSION "0.3.1"
 #endif
 static const char* kVersion = FASTCMP_VERSION;
 

@@ -146,7 +146,7 @@
 输出是普通的 Parquet 或 ORC 目录，可以直接建外部表。每次运行都在输出目录里写一个 `create_table.sql`，加 `--beeline` 时 fastcmp 自己执行，否则复制到 Hive 里执行即可。例如 `--key id --table audit.orders_diff --hive-partition dt=20261231 --compat hive3` 时：
 
 ```sql
--- Hive table audit.orders_diff over this fastcmp 0.3.0 output.
+-- Hive table audit.orders_diff over this fastcmp 0.3.1 output.
 -- Columns and types are those written to the files (schema.json: written_as).
 CREATE EXTERNAL TABLE IF NOT EXISTS audit.orders_diff (
   `id` BIGINT,

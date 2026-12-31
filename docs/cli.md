@@ -273,7 +273,7 @@ fastcmp schema -c job.yaml
 
 ```bash
 $ fastcmp version
-fastcmp 0.3.0 (Arrow 26.0.1)
+fastcmp 0.3.1 (Arrow 26.0.1)
 ```
 
 ## 环境变量

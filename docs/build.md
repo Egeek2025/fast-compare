@@ -29,7 +29,7 @@
 包是自包含的，不需要在机器上装 Arrow 或其他库：
 
 ```
-fastcmp-0.2.0-el8-x86_64/
+fastcmp-0.3.1-el8-x86_64/
   bin/fastcmp            # RPATH = $ORIGIN/../lib
   lib/libarrow.so.2600   # 以及 libparquet、libarrow_compute、libarrow_s3（Arrow 21 以后才有后两个）
   README.md  BUILD.md  example.yaml
@@ -38,9 +38,9 @@ fastcmp-0.2.0-el8-x86_64/
 
 ```
 sha256sum -c SHA256SUMS --ignore-missing
-tar -xzf fastcmp-0.2.0-el8-x86_64.tar.gz -C /opt
-/opt/fastcmp-0.2.0-el8-x86_64/bin/fastcmp version      # fastcmp 0.2.0 (Arrow 26.0.1)
-ln -s /opt/fastcmp-0.2.0-el8-x86_64/bin/fastcmp /usr/local/bin/fastcmp   # 可选；链接也能找到 lib/
+tar -xzf fastcmp-0.3.1-el8-x86_64.tar.gz -C /opt
+/opt/fastcmp-0.3.1-el8-x86_64/bin/fastcmp version      # fastcmp 0.3.1 (Arrow 26.0.1)
+ln -s /opt/fastcmp-0.3.1-el8-x86_64/bin/fastcmp /usr/local/bin/fastcmp   # 可选；链接也能找到 lib/
 ```
 
 - 包可以解压到任意目录，`bin/fastcmp` 通过 `$ORIGIN/../lib` 找到自带的库，不用设 `LD_LIBRARY_PATH`。
@@ -53,7 +53,7 @@ ln -s /opt/fastcmp-0.2.0-el8-x86_64/bin/fastcmp /usr/local/bin/fastcmp   # 可�
 
 ```
 scripts/el-build.sh el7          # 或 el8、el9；输出 dist/fastcmp-<版本>-el7-<架构>.tar.gz 和 .sha256
-scripts/el-build.sh el9 --version 0.2.0 --out /tmp/dist
+scripts/el-build.sh el9 --version 0.3.1 --out /tmp/dist
 JAVA_HOME=/usr/lib/jvm/java-17 scripts/el-build.sh el7 --spark   # 顺带编 Spark JNI 库
 ```
 
@@ -226,8 +226,8 @@ JNI 库只依赖 glibc（libstdc++ 静态链接）。用法和部署见 [Spark �
 ```
 # 1. 改 CMakeLists.txt 里的 project(fast_compare VERSION x.y.z)（main 上 CI 包的版本号来自这里）
 # 2. 合并到 main 后打标签并推送
-git tag -a v0.2.0 -m "fastcmp 0.2.0"
-git push origin v0.2.0
+git tag -a v0.3.1 -m "fastcmp 0.3.1"
+git push origin v0.3.1
 ```
 
 依赖版本都固定在脚本里：Arrow 在 `scripts/el-build.sh` 的平台表里（el7 只能用 20.0.0），yaml-cpp、CLI11、nlohmann-json 在 `scripts/deps.sh` 的 `deps` 列表里（标签加 commit）。升级时改这两处，CI 的依赖缓存会自动失效。
