@@ -328,7 +328,14 @@ void write_output_file(const Config& cfg, const std::shared_ptr<arrow::io::Outpu
     }
     auto use = props;
     if (!all_null.empty()) {
+      // Builder(const WriterProperties&) copies only the defaults in older Arrow (20, used for
+      // the el7/el8/el9 packages), not the per-column choices: carry those over by hand.
       parquet::WriterProperties::Builder b(*props);
+      for (const auto& f : t->schema()->fields()) {
+        const auto path = parquet::schema::ColumnPath::FromDotString(f->name());
+        if (props->dictionary_enabled(path)) b.enable_dictionary(f->name()); else b.disable_dictionary(f->name());
+        b.compression(f->name(), props->compression(path));
+      }
       for (const auto& name : all_null) b.disable_dictionary(name);
       use = b.build();
     }
