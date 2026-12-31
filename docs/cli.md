@@ -105,6 +105,7 @@ fastcmp diff --left /data/a --right /data/b -o /data/diff_ab --ignore etl_time
 | `--spill-dir DIR` | 见下 | 落盘文件放哪里（必须是本地目录） |
 | `--spill-compression C` | `none` | `none` 或 `lz4`：lz4 让落盘文件约小一半，每落盘 1 GB 多用约 2 核秒 |
 | `--no-disk-check` | 关 | 跳过落盘空间检查 |
+| `--table NAME` | 输出目录的最后一级 | `create_table.sql` 里的 Hive 表名，可以写成 `库.表` |
 | `--format F` | `parquet` | 输出文件格式：`parquet` 或 `orc`，见下面的“输出格式” |
 | `--compression C` | `zstd`（`--compat hive3` 时 `snappy`） | 输出文件的压缩：`zstd`、`snappy`、`gzip`（ORC 里叫 `zlib`，两个名字都可以）、`lz4`、`none` |
 | `--compat M` | `none` | `none` 或 `hive3`：写 Hive 3.x 能读的文件，见下面的“给 Hive 3 读” |
@@ -179,7 +180,7 @@ fastcmp delta --left hdfs:///ods.db/t/ds=2026-12-18 --right hdfs:///ods.db/t/ds=
 | `--compression C` | `zstd`（`--compat hive3` 时 `snappy`） | 变更行文件的压缩 |
 | `--compat M` | `none` | `none` 或 `hive3`，和 `diff` 相同 |
 | `--group-by 列[:day\|:month\|:year]` | | 报告里按这一列分组统计，如 `create_time:month`。带单位时列必须是日期、时间戳或文本 |
-| `--table NAME` | | 报告里显示的表名 |
+| `--table NAME` | | 报告里显示的表名，也是 `create_table.sql` 里的 Hive 表名 |
 | `--checkpoint-days N` | `7` | 报告的存储估算：第 1 年每几天一个检查点 |
 | `--checkpoint-days-later N` | `30` | 报告的存储估算：第 1 年以后每几天一个检查点 |
 | `--retention-years N` | `10` | 报告的存储估算：保留几年 |

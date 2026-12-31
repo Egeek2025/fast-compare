@@ -6,6 +6,8 @@
 # Needs Java and Maven; the first run downloads hive-exec and hadoop-client 3.1.0.
 # VEC=1: read with Hive's vectorized readers instead (the default for Hive 3 queries), printing every
 # row; needs Java 8, given as JAVA8=/path/to/java8/bin/java.
+# Check that an output's create_table.sql parses with Hive's own parser:
+#   java -cp 'tests/hive3/target/hiveread-1.jar:tests/hive3/target/lib/*' HiveParse out/create_table.sql
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
 [ -f "$here/target/hiveread-1.jar" ] || (cd "$here" && mvn -q -B package dependency:copy-dependencies -DoutputDirectory=target/lib)

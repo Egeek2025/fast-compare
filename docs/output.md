@@ -16,6 +16,7 @@
   diff/part-00000.parquet ...   差异行（--format orc 时是 .orc）
   summary.json                  行数、差异行数、耗时、输入文件清单、选项
   schema.json                   每列的配对、比较类型和写出类型
+  create_table.sql              Hive 建表语句（见“在 Hive / Spark 里读结果”）
   _SUCCESS                      空文件，写完的标记
 ```
 
@@ -90,7 +91,7 @@
   delta/part-00000.parquet ...   变更行（--format orc 时是 .orc）
   duplicates/part-00000.parquet  只在 --on-duplicate separate 时（没有重复主键时是空目录）
   report.md   report.json        分析报告
-  summary.json  schema.json  _SUCCESS
+  summary.json  schema.json  create_table.sql  _SUCCESS
 ```
 
 ### 变更行（delta/*.parquet）
@@ -176,14 +177,27 @@
 
 ## 在 Hive / Spark 里读结果
 
-输出是普通的 Parquet 目录，可以直接建外部表：
+输出是普通的 Parquet 或 ORC 目录，可以直接建外部表。每次运行都在输出目录里写一个 `create_table.sql`，复制到 Hive 里执行即可：
 
 ```sql
--- diff 的结果
-CREATE EXTERNAL TABLE audit.orders_diff (
-  _side STRING, _count BIGINT, order_id BIGINT, amount DECIMAL(38,2) -- 列和类型以 schema.json 的 compared_as 为准
-) STORED AS PARQUET LOCATION 'hdfs:///audit/orders_diff/ds=2026-12-19/diff';
+-- Hive table over this fastcmp 0.2.1 output. Change the table name as needed.
+-- Columns and types are those written to the files (schema.json: written_as).
+CREATE EXTERNAL TABLE IF NOT EXISTS orders_diff (
+  `_side` STRING,
+  `_count` BIGINT,
+  `order_id` BIGINT,
+  `amount` DECIMAL(10,2),
+  `create_time` TIMESTAMP
+)
+STORED AS PARQUET
+LOCATION 'hdfs:///audit/orders_diff/diff';
 ```
+
+- 列名和类型是文件里实际写的（`schema.json` 的 `written_as`），换成 Hive 的写法：`uint32` 是 `BIGINT`，`uint64` 是 `DECIMAL(20,0)`，时刻（time）是 `STRING`。
+- 表名：给了 `--table`（或作业文件里的 `output.table`、`delta.table`）时用它，可以写成 `库.表`；否则取输出目录的最后一级，非字母数字换成 `_`。
+- `delta` 的语句建在 `delta/` 上；用了 `--on-duplicate separate` 时再加一张 `表名_duplicates` 建在 `duplicates/` 上。
+- 没加 `--compat hive3` 时，语句开头会注明 Hive 3 读不了的地方（zstd 压缩、时间戳），提醒重跑时加上。
+- S3 上的输出，Hive 一般要把 LOCATION 里的 `s3://` 改成 `s3a://`，语句里会注明。
 
 ```python
 spark.read.parquet("hdfs:///audit/orders_diff/ds=2026-12-19/diff").groupBy("_side").sum("_count").show()

@@ -5,6 +5,7 @@
 #include <parquet/arrow/writer.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <set>
 #include <stdexcept>
@@ -142,37 +143,117 @@ void check_output(const Config& cfg) {
 
 const char* output_ext(const Config& cfg) { return cfg.out_format == "orc" ? ".orc" : ".parquet"; }
 
+std::shared_ptr<arrow::DataType> file_type(const Config& cfg, const std::shared_ptr<arrow::DataType>& ty) {
+  const bool orc_out = cfg.out_format == "orc";
+  const bool hive3 = cfg.compat == "hive3";
+  switch (ty->id()) {
+    // ORC has no time of day or duration, and Hive has neither: text and int64.
+    case arrow::Type::TIME32: case arrow::Type::TIME64: return orc_out || hive3 ? arrow::utf8() : ty;  // "08:30:00.250"
+    case arrow::Type::DURATION: return orc_out || hive3 ? arrow::int64() : ty;
+    // ORC and Hive have no unsigned integers (Hive reads a Parquet uint32 above 2^31 as NULL).
+    case arrow::Type::UINT8: return orc_out || hive3 ? arrow::int16() : ty;
+    case arrow::Type::UINT16: return orc_out || hive3 ? arrow::int32() : ty;
+    case arrow::Type::UINT32: return orc_out || hive3 ? arrow::int64() : ty;
+    case arrow::Type::UINT64: return orc_out || hive3 ? arrow::decimal128(20, 0) : ty;
+    case arrow::Type::TIMESTAMP: {
+      const auto& ts = static_cast<const arrow::TimestampType&>(*ty);
+      // Hive 3's ORC reader has no timestamp with local time zone: same int64 values, UTC wall clock.
+      if (orc_out && hive3 && !ts.timezone().empty()) return arrow::timestamp(ts.unit());
+      return ty;
+    }
+    default: return ty;
+  }
+}
+
+namespace {
+std::string hive_type(const arrow::DataType& t, std::string* note) {
+  switch (t.id()) {
+    case arrow::Type::BOOL: return "BOOLEAN";
+    case arrow::Type::INT8: return "TINYINT";
+    case arrow::Type::INT16: case arrow::Type::UINT8: return "SMALLINT";
+    case arrow::Type::INT32: case arrow::Type::UINT16: return "INT";
+    case arrow::Type::INT64: case arrow::Type::UINT32: return "BIGINT";
+    case arrow::Type::UINT64: return "DECIMAL(20,0)";
+    case arrow::Type::FLOAT: return "FLOAT";
+    case arrow::Type::DOUBLE: return "DOUBLE";
+    case arrow::Type::DECIMAL128: case arrow::Type::DECIMAL256: {
+      const auto& d = static_cast<const arrow::DecimalType&>(t);
+      return "DECIMAL(" + std::to_string(d.precision()) + "," + std::to_string(d.scale()) + ")";
+    }
+    case arrow::Type::STRING: case arrow::Type::LARGE_STRING: case arrow::Type::NA: return "STRING";
+    case arrow::Type::BINARY: case arrow::Type::LARGE_BINARY: case arrow::Type::FIXED_SIZE_BINARY: return "BINARY";
+    case arrow::Type::DATE32: case arrow::Type::DATE64: return "DATE";
+    case arrow::Type::TIMESTAMP: return "TIMESTAMP";
+    case arrow::Type::TIME32: case arrow::Type::TIME64:
+      *note = "Hive has no TIME type; with --compat hive3 this column is written as text";
+      return "STRING";
+    case arrow::Type::DURATION:
+      *note = "Hive has no duration type; with --compat hive3 this column is written as int64";
+      return "BIGINT";
+    default:
+      *note = "no Hive type for " + t.ToString();
+      return "STRING";
+  }
+}
+}  // namespace
+
+std::string hive_table_name(const Config& cfg, const std::string& out_uri) {
+  std::string base = cfg.table;
+  if (base.empty()) {
+    std::string u = out_uri;
+    while (!u.empty() && u.back() == '/') u.pop_back();
+    base = u.substr(u.find_last_of('/') + 1);
+  }
+  std::string name;
+  for (char ch : base) {
+    const unsigned char c = static_cast<unsigned char>(ch);
+    name += std::isalnum(c) ? static_cast<char>(std::tolower(c)) : (ch == '.' && cfg.table.size() ? '.' : '_');
+  }
+  if (name.empty() || std::isdigit(static_cast<unsigned char>(name[0]))) name = "t_" + name;
+  return name;
+}
+
+std::string hive_create_table(const Config& cfg, const std::string& table, const arrow::FieldVector& fields,
+                              const std::string& location, const std::string& version) {
+  std::string out = "-- Hive table over this fastcmp " + version + " output. Change the table name as needed.\n"
+                    "-- Columns and types are those written to the files (schema.json: written_as).\n";
+  bool has_ts = false;
+  for (const auto& f : fields) has_ts |= f->type()->id() == arrow::Type::TIMESTAMP;
+  if (cfg.compat != "hive3") {
+    if (cfg.compression == "zstd" || cfg.compression == "lz4")
+      out += "-- Hive 3 usually cannot read " + cfg.compression + " files: rerun with --compat hive3 for Hive 3.\n";
+    else if (has_ts)
+      out += "-- Hive 3 cannot read these timestamp columns: rerun with --compat hive3 for Hive 3.\n";
+  }
+  if (location.rfind("s3://", 0) == 0) out += "-- On S3, Hive usually needs the s3a:// scheme in LOCATION.\n";
+  out += "CREATE EXTERNAL TABLE IF NOT EXISTS " + table + " (\n";
+  for (size_t i = 0; i < fields.size(); ++i) {
+    std::string note;
+    std::string ty = hive_type(*file_type(cfg, fields[i]->type()), &note);
+    std::string name = fields[i]->name();
+    std::string quoted = "`";
+    for (char c : name) quoted += c == '`' ? std::string("``") : std::string(1, c);
+    quoted += "`";
+    out += "  " + quoted + " " + ty + (i + 1 < fields.size() ? "," : "");
+    if (!note.empty()) out += "  -- " + note;
+    out += "\n";
+  }
+  std::string loc;
+  for (char c : location) loc += c == '\'' ? std::string("\\'") : std::string(1, c);
+  out += std::string(")\nSTORED AS ") + (cfg.out_format == "orc" ? "ORC" : "PARQUET") + "\nLOCATION '" + loc + "';\n";
+  return out;
+}
+
 void write_output_file(const Config& cfg, const std::shared_ptr<arrow::io::OutputStream>& out,
                        const std::shared_ptr<arrow::Table>& table,
                        const std::shared_ptr<parquet::WriterProperties>& props,
                        const std::shared_ptr<parquet::ArrowWriterProperties>& arrow_props) {
-  const bool orc_out = cfg.out_format == "orc";
-  const bool hive3 = cfg.compat == "hive3";
   std::shared_ptr<arrow::Table> t = table;
   for (int i = 0; i < t->num_columns(); ++i) {
     const auto& f = t->schema()->field(i);
     const auto& ty = f->type();
-    // ORC has no such type, or Hive 3 cannot read it (it has no unsigned integers and reads a
-    // Parquet uint32 above 2^31 as NULL): the nearest type that both have.
-    std::shared_ptr<arrow::DataType> to;
-    const bool fix_unsigned = orc_out || hive3;
-    switch (ty->id()) {
-      case arrow::Type::TIME32: case arrow::Type::TIME64: if (orc_out) to = arrow::utf8(); break;  // "08:30:00.250"
-      case arrow::Type::DURATION: if (orc_out) to = arrow::int64(); break;
-      default: break;
-    }
-    if (fix_unsigned) switch (ty->id()) {
-      case arrow::Type::UINT8: to = arrow::int16(); break;
-      case arrow::Type::UINT16: to = arrow::int32(); break;
-      case arrow::Type::UINT32: to = arrow::int64(); break;
-      case arrow::Type::UINT64: to = arrow::decimal128(20, 0); break;
-      default: break;
-    }
-    if (orc_out && hive3 && ty->id() == arrow::Type::TIMESTAMP &&
-        !static_cast<const arrow::TimestampType&>(*ty).timezone().empty())
-      // Hive 3's ORC reader has no timestamp with local time zone: same int64 values, UTC wall clock.
-      to = arrow::timestamp(static_cast<const arrow::TimestampType&>(*ty).unit());
-    if (!to) continue;
+    auto to = file_type(cfg, ty);
+    if (to->Equals(*ty)) continue;
     std::vector<std::shared_ptr<arrow::Array>> chunks;
     for (const auto& c : t->column(i)->chunks()) {
       if (ty->id() == arrow::Type::TIMESTAMP || ty->id() == arrow::Type::DURATION)
@@ -182,7 +263,7 @@ void write_output_file(const Config& cfg, const std::shared_ptr<arrow::io::Outpu
     }
     t = ok(t->SetColumn(i, f->WithType(to), std::make_shared<arrow::ChunkedArray>(chunks, to)), "set column");
   }
-  if (!orc_out) {
+  if (cfg.out_format != "orc") {
     // A column that is NULL in every row of a row group gets an empty dictionary, and Hive's
     // vectorized Parquet reader (the default for Hive 3 queries) fails on it with
     // ArrayIndexOutOfBoundsException. Such a column has no values to encode: write it plain.

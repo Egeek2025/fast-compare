@@ -13,6 +13,7 @@ import json
 import math
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -653,6 +654,13 @@ def output_keeps_source_types():
         js = json.load(open(f"{out}/schema.json"))
         wa = {c["name"]: c["written_as"] for c in js["columns"]}
         check("schema.json", wa["amt"] == "decimal128(10, 2)" and wa["qty"] == "int64", str(wa))
+        sql = open(f"{out}/create_table.sql").read()
+        cols = dict(re.findall(r"^  `([^`]+)` ([A-Z]+(?:\(\d+,\d+\))?)", sql, re.M))
+        check("create_table.sql", cols == {"_side": "STRING", "_count": "BIGINT", "k": "SMALLINT", "qty": "BIGINT",
+                                            "f": "FLOAT", "amt": "DECIMAL(10,2)", "ts": "TIMESTAMP", "nts": "TIMESTAMP",
+                                            "s": "STRING", "ls": "STRING", "day": "DATE", "t": "STRING"}, str(cols))
+        check("create_table.sql", f"STORED AS {fmt.upper()}" in sql and f"LOCATION '{out}/diff';" in sql
+              and "CREATE EXTERNAL TABLE IF NOT EXISTS " + fmt + " (" in sql, sql)
 
 
 @case

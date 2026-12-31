@@ -25,6 +25,7 @@
 #include "config.h"
 #include "delta.h"
 #include "engine.h"
+#include "outcol.h"
 #include "nkdiff/report.h"
 #include "source.h"
 #include "storage.h"
@@ -297,6 +298,9 @@ int cmd_diff(const Config& cfg) {
     summary["columns_skipped"] = plan.skipped;
     write_json(out, stage + "/summary.json", summary);
     write_json(out, stage + "/schema.json", plan.to_json());
+    write_text(out, stage + "/create_table.sql",
+               fastcmp::hive_create_table(cfg, fastcmp::hive_table_name(cfg, out.uri()), plan.out_schema->fields(),
+                                          out.uri() + "/diff", kVersion));
     write_text(out, stage + "/_SUCCESS", "");
 
     if (staged) {
@@ -420,6 +424,19 @@ int cmd_delta(const Config& cfg) {
     summary["columns_skipped"] = plan.skipped;
     write_json(out, stage + "/summary.json", summary);
     write_json(out, stage + "/schema.json", plan.to_json());
+    {
+      arrow::FieldVector f{arrow::field("_op", arrow::utf8()), arrow::field("_count", arrow::int64()),
+                           arrow::field("_changed", arrow::utf8())};
+      arrow::FieldVector fd{arrow::field("_side", arrow::utf8())};
+      for (int i = 2; i < plan.out_schema->num_fields(); ++i) {
+        f.push_back(plan.out_schema->field(i));
+        fd.push_back(plan.out_schema->field(i));
+      }
+      const std::string name = fastcmp::hive_table_name(cfg, out.uri());
+      std::string sql = fastcmp::hive_create_table(cfg, name, f, out.uri() + "/delta", kVersion);
+      if (sep) sql += "\n" + fastcmp::hive_create_table(cfg, name + "_duplicates", fd, out.uri() + "/duplicates", kVersion);
+      write_text(out, stage + "/create_table.sql", sql);
+    }
     const auto in = fastcmp::report_input(cfg, res, *left, *right, secs);
     write_text(out, stage + "/report.json", nkdiff::report_json(in, res.stats));
     write_text(out, stage + "/report.md", nkdiff::report_markdown(in, res.stats));
@@ -597,6 +614,7 @@ int main(int argc, char** argv) {
   diff->add_option("--partitions", o.partitions, "spill partitions, a power of two (default: automatic)");
   diff->add_option("--spill-dir", o.spill, "directory for temporary spill files (default: next to the output)");
   diff->add_option("--compression", o.compression, "zstd | snappy | gzip | lz4 | none (default zstd; snappy with --compat hive3)");
+  diff->add_option("--table", o.table, "Hive table name for create_table.sql, e.g. audit.orders_diff (default: from the output path)");
   diff->add_option("--format", o.out_format, "output file format: parquet | orc (default parquet)");
   diff->add_option("--compat", o.compat,
                    "none | hive3: write files that Hive 3.x reads (snappy; Parquet: INT96 timestamps, writer.time.zone=UTC)");

@@ -158,7 +158,7 @@ fastcmp diff --left /data/a --right /data/b -o /data/diff_ab \
 
 输出编码：第一个写出的文件抽样最多 65,536 行，不同值超过一半的列（如订单号、时间戳）不用字典编码，所有文件共用这个结果，写进 `summary.json` 的 `output.dictionary_off`。1 亿行时抵消加写出快约 7%，文件略小。`--dictionary-off a,b`、`--dictionary-on c` 手动指定，优先于抽样；`--no-auto-dictionary` 关掉抽样。
 
-输出格式：`--format parquet`（默认）或 `--format orc`。两边类型相同的列按源表的类型写（`int32`、`decimal(10,2)`、时间戳的单位和时区都不变），两边不同的列按比较类型写，`schema.json` 的 `written_as` 记着每列写成了什么。
+输出格式：`--format parquet`（默认）或 `--format orc`。两边类型相同的列按源表的类型写（`int32`、`decimal(10,2)`、时间戳的单位和时区都不变），两边不同的列按比较类型写，`schema.json` 的 `written_as` 记着每列写成了什么，`create_table.sql` 是对应的 Hive 建表语句。
 
 给 Hive 3 读：加 `--compat hive3`（或 YAML 里 `output: {compat: hive3}`），Parquet 和 ORC 都适用。Hive 3.1 自带 parquet-mr 1.10 和 ORC 1.5，常见的 Hadoop 构建没有 zstd 本地库，读 zstd 的 Parquet 会报 `Can not read value at 0 in block -1`；ORC 1.5 不认 zstd，也不认带时区的时间戳。兼容模式改用 snappy 压缩（显式写了 `--compression` 则以它为准，并提示风险）；Parquet 时间戳写成 INT96，并在文件尾写 `writer.time.zone=UTC`，否则 Hive 会按集群时区把时间平移（台北差 8 小时）；ORC 里带时区的时间戳写成 UTC 时间。代价是 Parquet 文件比 zstd 大约 50%。`tests/hive3/run.sh` 用 hive-exec 3.1.3 自己的 Parquet 和 ORC 读取代码检查输出，需要 Java 和 Maven。
 

@@ -464,6 +464,10 @@ def hive3_compat_output():
     check("same rows", rows("hive") == rows("plain2"))
     s = json.load(open(f"{root}/hive/summary.json"))
     check("summary", s["options"]["compat"] == "hive3" and s["options"]["compression"] == "snappy", str(s["options"]))
+    sql = open(f"{root}/hive/create_table.sql").read()
+    check("create_table.sql", "CREATE EXTERNAL TABLE IF NOT EXISTS hive (\n  `_op` STRING,\n  `_count` BIGINT,\n"
+          "  `_changed` STRING,\n  `id` BIGINT," in sql and "`price` DECIMAL(12,2)" in sql and "`ts` TIMESTAMP" in sql
+          and f"LOCATION '{root}/hive/delta';" in sql and "Hive 3" not in sql, sql)
 
 
 def main():

@@ -139,6 +139,7 @@ YAML 里双引号中的 `\t`、`\x01` 会先被 YAML 转成真正的控制字符
 |---|---|---|---|
 | `path`（或 `uri`） | 字符串 | | 输出目录。命令行 `-o` |
 | `format` | 字符串 | `parquet` | `parquet` 或 `orc`。命令行 `--format` |
+| `table` | 字符串 | 输出目录的最后一级 | `create_table.sql` 里的 Hive 表名，可以写成 `库.表`。命令行 `--table` |
 | `compression` | 字符串 | `zstd`（`compat: hive3` 时 `snappy`） | `zstd`、`snappy`、`gzip`（或 `zlib`）、`lz4`、`none`。命令行 `--compression` |
 | `compat` | 字符串 | `none` | `none` 或 `hive3`：写 Hive 3.x 能读的文件（snappy；Parquet 用 INT96 时间戳和文件尾 `writer.time.zone=UTC`，ORC 不用带时区的时间戳），见[命令行参考](cli.md#fastcmp-diff)。命令行 `--compat` |
 | `overwrite` | 布尔 | `false` | 替换已有的输出目录。命令行 `--overwrite` |
@@ -154,7 +155,7 @@ YAML 里双引号中的 `\t`、`\x01` 会先被 YAML 转成真正的控制字符
 
 | 字段 | 类型 | 默认 | 说明 |
 |---|---|---|---|
-| `table`（或 `name`） | 字符串 | | 报告里显示的表名。命令行 `--table` |
+| `table`（或 `name`） | 字符串 | | 报告里显示的表名，也是 `create_table.sql` 里的 Hive 表名。命令行 `--table` |
 | `key` | 字符串列表 | 无 | 主键列 |
 | `exclude` | 字符串列表 | | 不比较、但输出的列，支持通配 |
 | `ignore` | 字符串列表 | | 完全去掉的列，支持通配 |

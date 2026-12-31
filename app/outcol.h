@@ -46,6 +46,16 @@ parquet::Compression::type codec_of(const std::string& s);
 void check_output(const Config& cfg);
 const char* output_ext(const Config& cfg);
 
+// The type a column of type `ty` is written as in the output files (see write_output_file).
+std::shared_ptr<arrow::DataType> file_type(const Config& cfg, const std::shared_ptr<arrow::DataType>& ty);
+
+// Hive DDL for an output directory: CREATE EXTERNAL TABLE over `location` with `fields` (as
+// Arrow types before file_type), STORED AS the output format. hive_table_name is cfg.table, or the
+// last part of the output path, made a valid Hive name.
+std::string hive_table_name(const Config& cfg, const std::string& out_uri);
+std::string hive_create_table(const Config& cfg, const std::string& table, const arrow::FieldVector& fields,
+                              const std::string& location, const std::string& version);
+
 // Writes one output file. Parquet uses props / arrow_props (from writer_props and the compat
 // mode). ORC uses cfg.compression; types ORC lacks are written as the nearest it has (time of
 // day as text, durations as int64, unsigned integers as the next wider signed type, uint64 as

@@ -194,6 +194,7 @@ void load_yaml(const std::string& path, Config& cfg) {
     if (o["uri"]) cfg.out = o["uri"].as<std::string>();
     if (o["path"]) cfg.out = o["path"].as<std::string>();
     if (o["format"]) cfg.out_format = o["format"].as<std::string>();
+    if (o["table"]) cfg.table = o["table"].as<std::string>();  // Hive table name in create_table.sql
     if (o["compression"]) cfg.compression = o["compression"].as<std::string>();
     if (o["compat"]) cfg.compat = o["compat"].as<std::string>();
     if (o["overwrite"]) cfg.overwrite = o["overwrite"].as<bool>();
